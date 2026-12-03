@@ -27,7 +27,7 @@ concurrency:
 
 env:
   # renovate: datasource=github-releases depName=rust-lang/rust
-  RUST_TOOLCHAIN: 1.100.0
+  RUST_TOOLCHAIN: 1.100.1
   CARGO_TERM_COLOR: always
 
 jobs:

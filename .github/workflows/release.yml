@@ -27,7 +27,7 @@ jobs:
       # This job holds signing keys and the tap token, so it may only reach
       # the hosts below. If a step fails on a blocked connection, the
       # harden-runner report linked from the run names the host.
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -77,7 +77,7 @@ jobs:
 
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          tool: cargo-zigbuild@0.24.0
+          tool: cargo-zigbuild@0.24.1
 
       # goreleaser only signs when MACOS_SIGN_P12 is set, so a missing secret
       # would quietly publish an unsigned binary. Fail instead.

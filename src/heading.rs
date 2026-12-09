@@ -8,8 +8,10 @@
 //!
 //! Each level is drawn at a fixed height in whole cell rows, so the image does
 //! not change when the pane is resized. A heading wider than the pane is
-//! shrunk to fit by whole rows (see [`images::fit`](crate::images::fit)); one that cannot shrink to a row
-//! is shown as text instead.
+//! wrapped onto more lines of that height (see [`wanted`]). A word wider
+//! than the pane is shrunk to fit by whole rows (see
+//! [`images::fit`](crate::images::fit)); one that cannot shrink to a row is
+//! shown as text instead.
 //!
 //! In a terminal that has kitty's text sizing protocol (OSC 66), headings are
 //! not images: they are text the terminal draws larger (see [`draw_sized`]),
@@ -383,33 +385,120 @@ fn text_size(buf: &mut Buffer, area: Rect, y: u16, line: &SizedLine) {
     }
 }
 
-/// What a heading image is made from, or `None` for a heading that stays
-/// text: an empty one, or one the fonts cannot draw. Checking here rather
-/// than in the job keeps a heading that cannot be drawn from being tried
-/// again on every reload. Headings drawn as text have no image.
-pub fn name(level: u8, content: &[Inline], theme: Theme) -> Option<String> {
+/// A heading image to make: the heading's lines, wrapped to the columns it
+/// is laid out in, and the name it is kept under.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wanted {
+    /// Names the image: the same for every layout that wraps the heading
+    /// the same way, so a resize only redraws it when its lines change.
+    pub name: String,
+    level: u8,
+    lines: Vec<Vec<Run>>,
+    theme: Theme,
+}
+
+impl Wanted {
+    /// Make the image.
+    pub fn job(&self) -> Job {
+        let (level, lines, theme, cell) = (self.level, self.lines.clone(), self.theme, cell());
+        Box::new(move || {
+            draw(level, &lines, cell, theme)
+                .and_then(|canvas| canvas.png())
+                .map_err(|e| format!("heading: {e}"))
+        })
+    }
+}
+
+/// The image for a heading laid out in `cols` columns, or `None` for a
+/// heading that stays text: an empty one, or one the fonts cannot draw.
+/// Checking here rather than in the job keeps a heading that cannot be
+/// drawn from being tried again on every layout. Headings drawn as text
+/// have no image.
+///
+/// A heading too wide for `cols` is wrapped at its spaces onto more lines,
+/// each as tall as one line of its level. A word too wide for a line has
+/// one to itself, and the image is shrunk to fit (see
+/// [`images::fit`](crate::images::fit)).
+pub fn wanted(level: u8, content: &[Inline], theme: Theme, cols: u16) -> Option<Wanted> {
     if drawn() != Drawn::Image {
         return None;
     }
     let runs = runs(content);
-    let (sans, mono) = fonts()?;
+    let fonts = fonts()?;
     let emoji = raster::emoji();
-    if runs.is_empty() || pieces(&runs, sans, mono, emoji, colours(level, theme)).is_none() {
+    if runs.is_empty() || pieces(&runs, fonts.0, fonts.1, emoji, colours(level, theme)).is_none() {
         return None;
     }
-    let (w, h) = cell();
-    Some(format!("heading:{level}:{}:{w}x{h}:{runs:?}", theme.name()))
+    let cell = cell();
+    let max = u32::from(cols.max(1)) * u32::from(cell.0);
+    let lines = wrap(&runs, |line| {
+        plan(fonts, level, line, cell, theme).is_ok_and(|p| p.width <= max)
+    });
+    let (w, h) = cell;
+    Some(Wanted {
+        name: format!("heading:{level}:{}:{w}x{h}:{lines:?}", theme.name()),
+        level,
+        lines,
+        theme,
+    })
 }
 
-/// Make the image for a heading.
-pub fn job(level: u8, content: &[Inline], theme: Theme) -> Job {
-    let runs = runs(content);
-    let cell = cell();
-    Box::new(move || {
-        draw(level, &runs, cell, theme)
-            .and_then(|canvas| canvas.png())
-            .map_err(|e| format!("heading: {e}"))
-    })
+/// `runs` as lines broken at spaces outside code, each as long as `fits`
+/// allows. A word that does not fit on a line of its own has one anyway.
+fn wrap(runs: &[Run], fits: impl Fn(&[Run]) -> bool) -> Vec<Vec<Run>> {
+    if fits(runs) {
+        return vec![runs.to_vec()];
+    }
+    // The words, each with the space after it.
+    let mut words: Vec<Vec<Run>> = vec![Vec::new()];
+    for (s, code) in runs {
+        if *code {
+            push(words.last_mut().expect("a word"), s, true);
+            continue;
+        }
+        for part in s.split_inclusive(' ') {
+            push(words.last_mut().expect("a word"), part, false);
+            if part.ends_with(' ') {
+                words.push(Vec::new());
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    let mut line: Vec<Run> = Vec::new();
+    for word in words.into_iter().filter(|w| !w.is_empty()) {
+        let mut longer = line.clone();
+        for (s, code) in &word {
+            push(&mut longer, s, *code);
+        }
+        if line.is_empty() || fits(&trimmed(&longer)) {
+            line = longer;
+        } else {
+            lines.push(trimmed(&line));
+            line = word;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(trimmed(&line));
+    }
+    lines
+}
+
+/// Add `s` to the end of `line`, joining the last run when of the same kind.
+fn push(line: &mut Vec<Run>, s: &str, code: bool) {
+    match line.last_mut() {
+        Some((text, c)) if *c == code => text.push_str(s),
+        _ => line.push((s.to_string(), code)),
+    }
+}
+
+/// `line` without the space a break leaves at its end.
+fn trimmed(line: &[Run]) -> Vec<Run> {
+    let mut out = line.to_vec();
+    if let Some((s, false)) = out.last_mut() {
+        s.truncate(s.trim_end_matches(' ').len());
+    }
+    out.retain(|(s, _)| !s.is_empty());
+    out
 }
 
 /// Text and code colours for a level, close to the text-mode styles. Code
@@ -543,35 +632,56 @@ fn emoji_box(sans: &FontVec, emoji: &Emoji, c: char, size: f32, x: f32) -> [f32;
     [x, middle - h / 2.0, x + w, middle + h / 2.0]
 }
 
-/// Draw `runs` on a clear background, a whole number of cells wide and tall.
-fn draw(level: u8, runs: &[Run], cell: (u16, u16), theme: Theme) -> Result<Canvas, String> {
-    let plan = plan(fonts().ok_or("no font")?, level, runs, cell, theme)?;
-    let mut canvas = Canvas::new(plan.width, plan.height);
+/// Draw `lines` one under another on a clear background, a whole number of
+/// cells wide and tall.
+fn draw(level: u8, lines: &[Vec<Run>], cell: (u16, u16), theme: Theme) -> Result<Canvas, String> {
+    let fonts = fonts().ok_or("no font")?;
+    let plans = lines
+        .iter()
+        .map(|line| plan(fonts, level, line, cell, theme))
+        .collect::<Result<Vec<_>, _>>()?;
+    let width = plans.iter().map(|p| p.width).max().unwrap_or(0);
+    let height = plans.iter().map(|p| p.height).sum();
+    let mut canvas = Canvas::new(width, height);
+    let mut top = 0.0;
+    for plan in &plans {
+        draw_line(&mut canvas, plan, top);
+        top += plan.height as f32;
+    }
+    Ok(canvas)
+}
+
+/// Draw one line as `plan` lays it out, `top` pixels down.
+fn draw_line(canvas: &mut Canvas, plan: &Plan, top: f32) {
+    let baseline = top + plan.baseline;
     let mut x = plan.left;
     for p in &plan.pieces {
         match p.face {
             Face::Outline(font) => {
-                x = canvas.text(font, plan.size, x, plan.baseline, &p.text, p.colour);
+                x = canvas.text(font, plan.size, x, baseline, &p.text, p.colour);
             }
             Face::Emoji(emoji) => {
                 for c in p.text.chars() {
                     let [l, t, r, b] = emoji_box(plan.sans, emoji, c, plan.size, x);
                     if let Some((bitmap, _)) = emoji.bitmap(c, plan.size) {
-                        let top = t + plan.baseline;
-                        canvas.image(&bitmap, l, top, r - l, b - t);
+                        canvas.image(&bitmap, l, t + baseline, r - l, b - t);
                     }
                     x = r;
                 }
             }
         }
     }
-    Ok(canvas)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::doc::{BlockKind, parse};
+
+    /// The name of a heading's image, laid out as wide as can be.
+    fn name(level: u8, content: &[Inline], theme: Theme) -> Option<String> {
+        wanted(level, content, theme, u16::MAX).map(|w| w.name)
+    }
 
     fn heading(md: &str) -> (u8, Vec<Inline>) {
         match parse(md).blocks.remove(0).kind {
@@ -632,7 +742,7 @@ mod tests {
 
     fn drawn(md: &str, cell: (u16, u16), theme: Theme) -> Canvas {
         let (level, content) = heading(md);
-        draw(level, &runs(&content), cell, theme).unwrap()
+        draw(level, &[runs(&content)], cell, theme).unwrap()
     }
 
     #[test]
@@ -703,7 +813,7 @@ mod tests {
             assert_eq!(name(level, &content, Theme::Dark), None, "{text}");
         }
         let runs = vec![("word ".repeat(400), false)];
-        assert!(draw(1, &runs, (10, 20), Theme::Dark).is_err());
+        assert!(draw(1, &[runs], (10, 20), Theme::Dark).is_err());
     }
 
     #[test]
@@ -1135,6 +1245,75 @@ mod tests {
         assert_eq!(runs(&content), vec![("a b c".to_string(), false)]);
     }
 
+    fn run(s: &str) -> Run {
+        (s.to_string(), false)
+    }
+
+    fn code(s: &str) -> Run {
+        (s.to_string(), true)
+    }
+
+    /// Lines of at most `n` characters.
+    fn chars(n: usize) -> impl Fn(&[Run]) -> bool {
+        move |line| line.iter().map(|(s, _)| s.chars().count()).sum::<usize>() <= n
+    }
+
+    #[test]
+    fn wrap_keeps_a_line_that_fits_as_it_is() {
+        let runs = [run("Use "), code("a b"), run(" now")];
+        assert_eq!(wrap(&runs, chars(11)), [runs.to_vec()]);
+    }
+
+    #[test]
+    fn wrap_breaks_at_spaces_outside_code_and_drops_them() {
+        let runs = [run("Use the "), code("smd --watch"), run(" flag now")];
+        assert_eq!(
+            wrap(&runs, chars(16)),
+            [
+                vec![run("Use the")],
+                vec![code("smd --watch"), run(" flag")],
+                vec![run("now")],
+            ]
+        );
+    }
+
+    #[test]
+    fn wrap_gives_a_word_too_long_for_a_line_its_own() {
+        let runs = [run("a verylongword b")];
+        assert_eq!(
+            wrap(&runs, chars(4)),
+            [vec![run("a")], vec![run("verylongword")], vec![run("b")]]
+        );
+    }
+
+    #[test]
+    fn wrap_keeps_no_break_spaces_together() {
+        let runs = [run("10\u{a0}km away")];
+        assert_eq!(
+            wrap(&runs, chars(6)),
+            [vec![run("10\u{a0}km")], vec![run("away")]]
+        );
+    }
+
+    #[test]
+    fn a_heading_too_wide_for_its_columns_is_drawn_on_more_lines() {
+        if fonts().is_none() {
+            return;
+        }
+        let (level, content) = heading(&format!("## {}\n", "wrap me ".repeat(12)));
+        let wide = wanted(level, &content, Theme::Dark, u16::MAX).unwrap();
+        let narrow = wanted(level, &content, Theme::Dark, 30).unwrap();
+        assert_eq!(wide.lines.len(), 1);
+        assert!(narrow.lines.len() > 1);
+        assert_ne!(wide.name, narrow.name);
+        // Each line two rows tall and no wider than the columns.
+        let (cw, ch) = cell();
+        let canvas = draw(level, &narrow.lines, (cw, ch), Theme::Dark).unwrap();
+        let (w, h) = canvas.size();
+        assert_eq!(h, narrow.lines.len() as u32 * 2 * u32::from(ch));
+        assert!(w <= 30 * u32::from(cw), "{w}");
+    }
+
     #[test]
     fn the_name_has_the_default_cell_size() {
         assert_eq!(fonts().is_some(), raster::sans_bold().is_ok());
@@ -1143,8 +1322,8 @@ mod tests {
         }
         let (level, content) = heading("# Title\n");
         assert_eq!(
-            name(level, &content, Theme::Dark).as_deref(),
-            Some("heading:1:dark:8x16:[(\"Title\", false)]")
+            name(level, &content, Theme::Dark),
+            Some("heading:1:dark:8x16:[[(\"Title\", false)]]".to_string())
         );
     }
 

@@ -291,6 +291,9 @@ impl View {
     fn lay_out(&mut self, kept: Option<(Anchor, usize)>) {
         self.highlighted = highlight::ready().is_some();
         self.layout = render_folds(&self.doc, self.width, &self.images, &self.flipped);
+        let headings = self.layout.headings.iter();
+        let wanted = headings.map(|h| (images::Key(h.name.clone()), h.job()));
+        self.images.want_laid_out(wanted.collect());
         self.refresh_search(kept);
     }
 

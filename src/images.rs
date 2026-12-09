@@ -27,7 +27,7 @@ use resvg::usvg::fontdb::Database;
 
 use crate::doc::{Block, BlockKind, FigureKind};
 use crate::theme;
-use crate::{heading, kitty, maths, mermaid, raster, remote};
+use crate::{kitty, maths, mermaid, raster, remote};
 
 /// How long a shared memory object sent to the terminal is left for it to
 /// read. The terminal reads it as soon as it gets the command and removes it;
@@ -36,7 +36,7 @@ const SHARED_MEMORY_KEEP: Duration = Duration::from_secs(10);
 
 /// What an image is made from. Two blocks with the same key share one image.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Key(String);
+pub struct Key(pub(crate) String);
 
 /// PNG bytes and the pixel size from their header.
 #[derive(Debug, Clone, PartialEq)]
@@ -193,6 +193,8 @@ pub struct Images {
     /// False when the terminal has no kitty graphics: every block is text.
     graphics: bool,
     entries: HashMap<Key, Entry>,
+    /// The images the last layout asked for, which [`Images::want`] keeps.
+    laid_out: HashSet<Key>,
     /// The directory of the note on screen, which the keys of its images
     /// are relative to.
     base: PathBuf,
@@ -215,6 +217,7 @@ impl Images {
             cell: (cell.0.max(1), cell.1.max(1)),
             graphics: true,
             entries: HashMap::new(),
+            laid_out: HashSet::new(),
             base: PathBuf::new(),
             // Start at a random id, so another program's images in the same
             // terminal, or another smd's, are unlikely to share one.
@@ -307,8 +310,12 @@ impl Images {
             .map(|(key, job)| (self.resolved(&key), job))
             .collect();
         let keep: HashSet<&Key> = wanted.iter().map(|(k, _)| k).collect();
+        let laid_out = &self.laid_out;
         let deleted = &mut self.deleted;
         self.entries.retain(|key, entry| {
+            if laid_out.contains(key) {
+                return true;
+            }
             if matches!(entry.state, State::Failed(_)) {
                 return false;
             }
@@ -321,6 +328,28 @@ impl Images {
         for (key, job) in wanted {
             self.request(key, job);
         }
+    }
+
+    /// Ask for exactly these images for the layout, as the headings it drew
+    /// at its width: start the new ones and forget the ones the last layout
+    /// asked for and this one did not, deleting from the terminal any that
+    /// were uploaded. One that failed is not tried again, as layouts follow
+    /// one another without the image changing.
+    pub fn want_laid_out(&mut self, wanted: Vec<(Key, Job)>) {
+        let keep: HashSet<Key> = wanted.iter().map(|(k, _)| k.clone()).collect();
+        let old = std::mem::take(&mut self.laid_out);
+        let deleted = &mut self.deleted;
+        self.entries.retain(|key, entry| {
+            let kept = !old.contains(key) || keep.contains(key);
+            if !kept && entry.placed.is_some() {
+                deleted.push(entry.id);
+            }
+            kept
+        });
+        for (key, job) in wanted {
+            self.request(key, job);
+        }
+        self.laid_out = keep;
     }
 
     /// Take in the images that finished since the last call. Returns true when
@@ -426,6 +455,7 @@ impl Images {
 
     /// Delete every uploaded image from the terminal, as on exit.
     pub fn delete_all(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.want_laid_out(Vec::new());
         self.want(Vec::new());
         let flushed = self.flush(out, &[]);
         self.unlink_objects(Instant::now(), Duration::ZERO);
@@ -434,7 +464,8 @@ impl Images {
 }
 
 /// The image a block is drawn as, if any. An image file's key is relative to
-/// the note on screen.
+/// the note on screen. A heading's image depends on the width it is laid out
+/// in, so the layout asks for it (see [`Images::want_laid_out`]).
 pub fn key(block: &Block) -> Option<Key> {
     match &block.kind {
         BlockKind::Image { src, .. } => image_key(src, remote::enabled()),
@@ -449,9 +480,6 @@ pub fn key(block: &Block) -> Option<Key> {
             "mermaid:{}",
             mermaid::name(source, theme::current())
         ))),
-        BlockKind::Heading { level, content } => {
-            heading::name(*level, content, theme::current()).map(Key)
-        }
         _ => None,
     }
 }
@@ -494,7 +522,6 @@ pub fn wanted(block: &Block, base: &Path) -> Option<(Key, Job)> {
             kind: FigureKind::Mermaid,
             source,
         } => mermaid::job(source.clone(), theme::current()),
-        BlockKind::Heading { level, content } => heading::job(*level, content, theme::current()),
         _ => return None,
     };
     Some((key, job))
@@ -1281,6 +1308,54 @@ pub mod tests {
         std::fs::write(dir.join("d.png"), png(10, 20)).unwrap();
         want(&mut images);
         assert_eq!(images.ready(&file_key("d.png")).unwrap().px, (10, 20));
+    }
+
+    #[test]
+    fn laid_out_images_and_the_documents_are_kept_apart() {
+        let key = |s: &str| Key(s.to_string());
+        let mut images = Images::new((10, 20));
+        images.want(vec![(key("doc"), job(png(10, 20)))]);
+        images.want_laid_out(vec![(key("a"), job(png(10, 20)))]);
+        settle(&mut images);
+        // A reload keeps the layout's, and a layout the document's.
+        images.want(vec![(key("doc"), job(png(10, 20)))]);
+        assert!(images.ready(&key("a")).is_some());
+        images.want_laid_out(vec![(key("b"), job(png(10, 20)))]);
+        settle(&mut images);
+        assert!(images.ready(&key("doc")).is_some());
+        assert!(images.ready(&key("b")).is_some());
+        assert!(images.ready(&key("a")).is_none());
+    }
+
+    #[test]
+    fn a_failed_laid_out_image_is_not_tried_again_by_the_next_layout() {
+        let key = Key("h".to_string());
+        let mut images = Images::new((10, 20));
+        images.want_laid_out(vec![(key.clone(), Box::new(|| Err("boom".into())))]);
+        settle(&mut images);
+        images.want_laid_out(vec![(key.clone(), Box::new(|| panic!("tried again")))]);
+        settle(&mut images);
+        assert!(!images.receive());
+        assert_eq!(images.error(&key), Some("boom"));
+    }
+
+    #[test]
+    fn a_laid_out_image_the_next_layout_drops_is_deleted_from_the_terminal() {
+        let key = Key("h".to_string());
+        let mut images = Images::new((10, 20));
+        images.want_laid_out(vec![(key.clone(), job(png(10, 20)))]);
+        settle(&mut images);
+        let id = images.ready(&key).unwrap().id;
+        let placed = Placement {
+            id,
+            cols: 1,
+            rows: 1,
+        };
+        images.flush(&mut Vec::new(), &[placed]).unwrap();
+        images.want_laid_out(Vec::new());
+        let mut out = Vec::new();
+        images.flush(&mut out, &[]).unwrap();
+        assert!(!commands(out).is_empty());
     }
 
     /// `data` written to a file and loaded from it.

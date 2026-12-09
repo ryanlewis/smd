@@ -36,6 +36,9 @@ pub struct Layout {
     pub folds: Vec<FoldSpot>,
     /// Every line of a heading the terminal draws larger, in document order.
     pub sized: Vec<heading::SizedLine>,
+    /// The image of every heading drawn as one, for the width it was laid
+    /// out at, in document order. Each is drawn as text until it is ready.
+    pub headings: Vec<heading::Wanted>,
     /// Every line that carries on the text of the one before it, where the
     /// text wrapped, in order.
     pub joins: Vec<Join>,
@@ -244,9 +247,17 @@ fn placement(
     rest: &[Span<'static>],
     ctx: &mut Ctx,
 ) -> Option<Placement> {
-    let key = images::key(block)?;
     let prefix = spans_width(first).max(spans_width(rest));
     let avail = width.saturating_sub(prefix).clamp(1, u16::MAX as usize) as u16;
+    let key = match &block.kind {
+        BlockKind::Heading { level, content } if ctx.images.graphics() => {
+            let wanted = heading::wanted(*level, content, theme::current(), avail)?;
+            let key = images::Key(wanted.name.clone());
+            ctx.layout.headings.push(wanted);
+            key
+        }
+        _ => images::key(block)?,
+    };
     let ready = ctx.images.ready(&key)?;
     let fitted = images::fit(ready.px, ctx.images.cell(), avail)?;
     let size = *ctx.sizes.entry(ready.id).or_insert(fitted);
@@ -2569,16 +2580,60 @@ mod tests {
         assert_eq!(layout.lines.last().unwrap().to_string(), "│ [image: w]");
     }
 
+    /// The key of the image of `doc`'s first block, a heading, laid out in
+    /// `cols` columns, or `None` without a system font.
+    fn heading_key(doc: &Document, cols: u16) -> Option<images::Key> {
+        let BlockKind::Heading { level, content } = &doc.blocks[0].kind else {
+            panic!("not a heading");
+        };
+        let wanted = heading::wanted(*level, content, theme::current(), cols)?;
+        Some(images::Key(wanted.name))
+    }
+
+    #[test]
+    fn a_long_heading_image_wraps_rather_than_shrinks() {
+        use crate::images::tests::{job, png, settle};
+        let md = format!("## {}\n", "a long heading ".repeat(10));
+        let doc = parse(&md);
+        let Some(narrow) = heading_key(&doc, 40) else {
+            return;
+        };
+        // Wrapped at 40 columns, so drawn apart from the line at 400.
+        assert_ne!(heading_key(&doc, 400), Some(narrow.clone()));
+        let mut store = Images::new((10, 20));
+        let layout = render(&doc, 40, &store);
+        let names: Vec<_> = layout.headings.iter().map(|h| &h.name).collect();
+        assert_eq!(names, [&narrow.0]);
+        // Lines of two rows each, as wide as the view.
+        store.request(narrow, job(png(400, 40 * 4)));
+        settle(&mut store);
+        let layout = render(&doc, 40, &store);
+        let sizes: Vec<_> = layout
+            .placements()
+            .iter()
+            .map(|p| (p.cols, p.rows))
+            .collect();
+        assert_eq!(sizes, [(40, 8)]);
+    }
+
+    #[test]
+    fn heading_images_are_asked_for_only_with_graphics() {
+        let doc = parse("# Title\n");
+        assert!(render(&doc, 40, &Images::text()).headings.is_empty());
+    }
+
     #[test]
     fn a_heading_image_shrinks_by_whole_rows_then_falls_back_to_text() {
         use crate::images::tests::{job, png, settle};
         let doc = parse("# Title\n");
         let mut store = Images::new((10, 20));
-        // A level-one heading drawn 40 by 3 cells.
+        // A level-one heading drawn 40 by 3 cells. One word wraps the same
+        // at every width, so has one image.
         // No heading image without a system font.
-        let Some(key) = images::key(&doc.blocks[0]) else {
+        let Some(key) = heading_key(&doc, 80) else {
             return;
         };
+        assert_eq!(heading_key(&doc, 13), Some(key.clone()));
         store.request(key, job(png(400, 60)));
         settle(&mut store);
         let size = |width| {

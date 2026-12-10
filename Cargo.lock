@@ -1406,6 +1406,7 @@ version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ea06a44c1a03c7c121647fd805aacb72bb8c7bef5cc97d2e49ac1932572c549"
 dependencies = [
+ "dugong",
  "indexmap",
  "manatee",
  "merman-model",
@@ -1454,6 +1455,7 @@ checksum = "0920ac7793b1ab2f5f92561e6c8e0df6eefdf5d2054a9e8d5ca793720185bfa6"
 dependencies = [
  "cssparser",
  "data-url",
+ "dugong",
  "euclid",
  "imagesize 0.14.0",
  "indexmap",
@@ -1485,6 +1487,7 @@ checksum = "2b47f7ac427db0f1b9d7760ac2e368d678f853a5c32a9b2d128c30dff46de13e"
 dependencies = [
  "base64",
  "cssparser",
+ "dugong",
  "indexmap",
  "kurbo",
  "memchr",
@@ -1510,6 +1513,7 @@ checksum = "dcc0bc97498cf888e662992a7688888b570a1fd9dc6d77646cd71c23e62a6c24"
 dependencies = [
  "base64",
  "cssparser",
+ "dugong",
  "euclid",
  "indexmap",
  "kurbo",

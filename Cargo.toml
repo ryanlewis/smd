@@ -30,7 +30,7 @@ imagesize = { version = "=0.15.0", default-features = false, features = ["gif", 
 resvg = { version = "=0.50.0", default-features = false, features = ["text", "raster-images", "svgz"] }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse"] }

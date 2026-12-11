@@ -22,7 +22,7 @@ gif = { version = "=0.14.2", default-features = false, features = ["std"] }
 latex-rust = { version = "=3.0.3", default-features = false, features = ["png"] }
 libc = "=0.2.191"
 # Draws mermaid diagrams. ELK layout is left out: it is EPL-2.0.
-merman = { version = "=0.11.0", default-features = false, features = ["all-diagrams", "png", "layout-cytoscape", "native-fonts"] }
+merman = { version = "=0.12.0", default-features = false, features = ["all-diagrams", "png", "layout-cytoscape", "layout-dagre", "native-fonts"] }
 png = { version = "=0.18.1", default-features = false }
 # Reads the size of images inside web SVGs before they are decoded. resvg
 # already uses it, so it adds no crates.
@@ -38,7 +38,7 @@ two-face = { version = "=0.5.3", default-features = false, features = ["syntect-
 unicode-width = "=0.2.3"
 # Fetches web images when `remote_images` is on. rustls with ring and the
 # webpki roots: no OpenSSL, no async runtime.
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls"] }
 zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 
 # On macOS, kqueue cannot watch /dev/tty, so with `cmd | smd` crossterm could

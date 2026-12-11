@@ -8,7 +8,7 @@ A sexy markdown reader for the terminal that draws mermaid diagrams, maths and h
 
 - **Diagrams.** A ` ```mermaid ` code block is drawn as an image, by [merman](https://github.com/Latias94/merman).
 - **Maths.** Display maths (`$$ ... $$` on its own, or a ` ```math ` block) is drawn as an image. Inline maths stays as text.
-- **Headings.** Headings are drawn larger for higher levels. In a terminal with kitty's [text sizing protocol](https://sw.kovidgoyal.net/kitty/text-sizing-protocol/), such as kitty 0.40 or later, they are text the terminal draws larger, so you can select them and follow their links. Elsewhere they are images in a real font, including colour emoji.
+- **Headings.** Headings are drawn larger for higher levels. In a terminal with kitty's [text sizing protocol](https://sw.kovidgoyal.net/kitty/text-sizing-protocol/), such as kitty 0.40 or later, they are text the terminal draws larger, so you can select them and follow their links. Elsewhere they are images in a real font, including colour emoji. A heading too wide for the pane wraps onto more lines rather than shrinking.
 - **Images.** A paragraph that holds only a PNG, GIF (first frame), JPEG or SVG, such as `![diagram](diagram.png)` or an HTML `<img>`, is shown as the image. Local images are read from the markdown file's folder. Images from the web are fetched only when you turn them on (see [Images from the web](#images-from-the-web)).
 - **Code blocks.** Code is coloured by the language named on its fence, such as `rust` or `diff`, in the terminal's own colours, on a panel a little lighter than the background (darker on a light one).
 - **Tables.** A table wider than the pane wraps its cells. A table with too many columns to wrap well is shown as one card per row, with a `Header: value` line for each cell.
@@ -165,7 +165,7 @@ Or with the install script, which downloads the latest release, checks it agains
 curl -fsSL https://raw.githubusercontent.com/ryanlewis/smd/main/install.sh | sh
 ```
 
-Set `SMD_INSTALL_DIR` to install somewhere else, or `SMD_VERSION` to pick a release, such as `curl -fsSL ... | SMD_VERSION=0.2.0 sh`.
+Set `SMD_INSTALL_DIR` to install somewhere else, or `SMD_VERSION` to pick a release, such as `curl -fsSL ... | SMD_VERSION=0.3.0 sh`.
 
 Or download a binary from the [releases page](https://github.com/ryanlewis/smd/releases). The Linux builds need glibc 2.30 or later.
 

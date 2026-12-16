@@ -75,7 +75,7 @@ jobs:
           mirror: https://pkg.machengine.org/zig
           use-cache: false
 
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-zigbuild@0.24.1
 
@@ -95,7 +95,7 @@ jobs:
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
-          version: v2.20.5
+          version: v2.20.6
           # Notarization waits on Apple's queue, which can pass the 30m default.
           args: release --clean --timeout 60m
         # Secrets go to this step only, so other steps and what they download

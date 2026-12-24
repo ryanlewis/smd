@@ -82,7 +82,8 @@ impl Embedder<'_> {
         doc.blocks
             .retain(|b| !matches!(b.kind, BlockKind::Frontmatter(_)));
         if let Some(heading) = heading {
-            doc.blocks = section(std::mem::take(&mut doc.blocks), &heading)?;
+            let at = vault::find_heading(&doc.source, &doc.blocks, &heading, false)?;
+            doc.blocks = section(std::mem::take(&mut doc.blocks), at)?;
         }
         self.seen.push(file);
         self.embed_in(&mut doc.blocks, &doc.source, &path);
@@ -219,17 +220,16 @@ fn lone_embed(block: &Block, source: &str) -> Option<(String, Link)> {
     Some((title, link?.clone()))
 }
 
-/// The heading matching `wanted` and the blocks under it, up to the next
-/// heading as high or higher.
-fn section(blocks: Vec<Block>, wanted: &str) -> Option<Vec<Block>> {
+/// The heading that starts at `at` in the source and the blocks under it, up
+/// to the next heading as high or higher.
+fn section(blocks: Vec<Block>, at: usize) -> Option<Vec<Block>> {
     let level = |b: &Block| match &b.kind {
         BlockKind::Heading { level, .. } => Some(*level),
         _ => None,
     };
-    let start = blocks.iter().position(|b| match &b.kind {
-        BlockKind::Heading { content, .. } => vault::heading_matches(&plain(content), wanted),
-        _ => false,
-    })?;
+    let start = blocks
+        .iter()
+        .position(|b| b.span.start == at && level(b).is_some())?;
     let top = level(&blocks[start])?;
     let mut out: Vec<Block> = blocks.into_iter().skip(start).collect();
     let end = out[1..]
@@ -238,16 +238,6 @@ fn section(blocks: Vec<Block>, wanted: &str) -> Option<Vec<Block>> {
         .map_or(out.len(), |i| i + 1);
     out.truncate(end);
     Some(out)
-}
-
-fn plain(content: &[Inline]) -> String {
-    content
-        .iter()
-        .map(|i| match i {
-            Inline::Text { text, .. } => text.as_str(),
-            Inline::Break => " ",
-        })
-        .collect()
 }
 
 fn is_relative(src: &str) -> bool {
@@ -340,6 +330,38 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_embed_finds_the_heading_a_link_would() {
+        let v = TempVault::new(
+            "embed-numbered",
+            &[
+                (
+                    "a.md",
+                    "![[b#usage-2]]\n\n![[b#v11.0]]\n\n![[b#Usage]]\n\n![[b#step-1]]\n",
+                ),
+                (
+                    "b.md",
+                    "> # Usage\n\n# Usage\n\none\n\n# Usage\n\ntwo\n\n\
+                     # v1.10\n\nold\n\n# v11.0\n\nnew\n\n\
+                     # step\n\n# step\n\n# step-1\n\nthree\n",
+                ),
+            ],
+        );
+        let doc = v.open("a.md");
+        let last = |i: usize| match &doc.blocks[i].kind {
+            BlockKind::Embed { doc, .. } => {
+                doc.source[doc.blocks.last().unwrap().span.clone()].trim()
+            }
+            other => panic!("not embedded: {other:?}"),
+        };
+        assert_eq!(last(0), "two");
+        assert_eq!(last(1), "new");
+        // One in a quote has no section, so the first that has is shown.
+        assert_eq!(last(2), "one");
+        // The text itself comes before a number for a repeat.
+        assert_eq!(last(3), "three");
+    }
+
+    #[test]
     fn what_cannot_be_embedded_stays_a_link() {
         let v = TempVault::new(
             "embed-links",
@@ -428,7 +450,7 @@ mod tests {
         assert_eq!(
             dests,
             [
-                format!("{sub}/b.md#Top"),
+                format!("{sub}/b.md##Top"),
                 format!("{sub}/c.md"),
                 format!("{sub}/c.md"),
                 "https://x.y/".to_string(),
@@ -719,7 +741,7 @@ mod tests {
         let vault = Vault::for_file(&path);
         embed_notes(&vault, &mut doc, &path, None);
         let dests = embedded_dests(&doc);
-        assert_eq!(dests, ["#Top", "a.md"]);
+        assert_eq!(dests, ["##Top", "a.md"]);
         let back = Link::from("a.md");
         assert_eq!(
             vault.follow(&back, &path),

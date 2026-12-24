@@ -25,7 +25,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame, Terminal};
 
 use crate::config::{Action, Align, Config, Tasks, WebLinks};
-use crate::doc::{self, BlockKind, Document, Inline, Link};
+use crate::doc::{self, Document, Link};
 use crate::embed;
 use crate::help;
 use crate::highlight;
@@ -202,12 +202,12 @@ impl View {
     }
 
     /// Scroll to the anchor named `wanted`, such as a footnote, or else the
-    /// first heading matching it, opening any shut fold around it. Returns
-    /// false when there is neither.
+    /// heading it leads to, opening any shut fold around it. Returns false
+    /// when there is neither.
     pub fn jump_to_heading(&mut self, wanted: &str) -> bool {
-        let anchor = self.doc.anchor(wanted);
-        let Some(at) = anchor.or_else(|| heading_start(&self.doc.source, &self.doc.blocks, wanted))
-        else {
+        let anchor = self.doc.anchor(wanted.trim_start_matches('#'));
+        let heading = || vault::find_heading(&self.doc.source, &self.doc.blocks, wanted, true);
+        let Some(at) = anchor.or_else(heading) else {
             return false;
         };
         self.open_folds_around(at);
@@ -925,36 +925,6 @@ impl View {
     }
 }
 
-/// Where the first heading matching `wanted` starts in the source, looking
-/// inside quotes and lists too. A heading matches by its text or, as one
-/// with `:tada:` in it is shown with an emoji, by its source.
-fn heading_start(source: &str, blocks: &[doc::Block], wanted: &str) -> Option<usize> {
-    blocks.iter().find_map(|b| match &b.kind {
-        BlockKind::Heading { content, .. } => {
-            let text: String = content
-                .iter()
-                .map(|i| match i {
-                    Inline::Text { text, .. } => text.as_str(),
-                    Inline::Break => " ",
-                })
-                .collect();
-            let typed = source.get(b.span.clone()).unwrap_or("");
-            (vault::heading_matches(&text, wanted) || vault::heading_matches(typed, wanted))
-                .then_some(b.span.start)
-        }
-        BlockKind::Quote(inner)
-        | BlockKind::Callout { blocks: inner, .. }
-        | BlockKind::Details { blocks: inner, .. } => heading_start(source, inner, wanted),
-        BlockKind::List { items, .. } => items
-            .iter()
-            .find_map(|item| heading_start(source, &item.blocks, wanted)),
-        BlockKind::Definition { definitions, .. } => definitions
-            .iter()
-            .find_map(|details| heading_start(source, details, wanted)),
-        _ => None,
-    })
-}
-
 /// Make `cell` part of link `id` to `url`. Each cell opens and closes the
 /// link around its own text, so a cell redrawn alone is still right, and
 /// the shared id lets the terminal treat them as one link.
@@ -1394,6 +1364,7 @@ impl Browser {
 
     fn jump(&mut self, heading: &str) {
         if !self.view.jump_to_heading(heading) {
+            let heading = heading.trim_start_matches('#');
             self.say(format!("no heading found: {heading}"));
         }
     }
@@ -2226,7 +2197,7 @@ fn run_browser<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc::parse;
+    use crate::doc::{BlockKind, parse};
     use crate::testdir::TempDir;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -3581,6 +3552,40 @@ mod tests {
     }
 
     #[test]
+    fn jump_to_a_repeated_heading_by_its_number() {
+        let md = format!(
+            "# Top\n\n{0}## Usage\n\none\n\n{0}## Usage\n\ntwo\n\n{0}",
+            paragraphs(10)
+        );
+        let mut v = new_view(&md);
+        v.resize(20, 5);
+        assert!(v.jump_to_heading("usage-1"));
+        assert_eq!(top(&v), "Usage");
+        assert_eq!(v.layout.lines[v.scroll + 2].to_string(), "two");
+    }
+
+    #[test]
+    fn a_wiki_link_goes_to_the_heading_with_its_text_before_a_numbered_one() {
+        let steps = "# step\n\none\n\n# step\n\ntwo\n\n# step-1\n\nthree\n\n";
+        let a = format!("![[b]]\n\n{steps}{}", paragraphs(10));
+        let b = "[[#step-1]]\n\n[m](#step-1)\n\n[[a#step-1]]\n";
+        let (mut b, _dir) = browser("step-links", &[("a.md", &a), ("b.md", b), ("c.md", "c")]);
+        b.view.resize(40, 5);
+        let row = |b: &Browser| b.view.layout.lines[b.view.scroll + 2].to_string();
+        b.follow(&wiki("#step-1"));
+        assert_eq!(row(&b), "three");
+        b.follow(&Link::from("#step-1"));
+        assert_eq!(row(&b), "two");
+        b.follow(&wiki("c"));
+        b.follow(&wiki("a#step-1"));
+        assert_eq!(row(&b), "three");
+        // The last link in the embedded note leads into this one.
+        let back = b.view.layout.links.last().unwrap().link.clone();
+        b.follow(&back);
+        assert_eq!(row(&b), "three");
+    }
+
+    #[test]
     fn jump_to_a_heading_in_a_shut_callout_opens_it() {
         let md = format!(
             "{0}> [!faq]- More\n> ## Details\n> text\n\n{0}",
@@ -3930,9 +3935,12 @@ mod tests {
             ("Two\\\nLines\n===\n\n# Two\n", "two lines", "Two"),
         ] {
             let doc = parse(md);
-            let found = heading_start(&doc.source, &doc.blocks, wanted);
+            let found = vault::find_heading(&doc.source, &doc.blocks, wanted, true);
             assert_eq!(found, md.find(at), "{md:?}");
-            assert_eq!(heading_start(&doc.source, &doc.blocks, "missing"), None);
+            assert_eq!(
+                vault::find_heading(&doc.source, &doc.blocks, "missing", true),
+                None
+            );
         }
     }
 

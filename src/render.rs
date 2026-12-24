@@ -1772,6 +1772,17 @@ mod tests {
             assert_eq!(sized_texts(&layout), sized_texts(&clean), "{esc:?}");
             assert_eq!(layout.links, clean.links, "{esc:?}");
         }
+        // An entity in the alt text of an image in HTML.
+        let image = |esc, bel| {
+            let alt = format!("{esc}]52;c;QUFB{bel}");
+            sized(&format!("# a<img src=\"i.png\" alt=\"{alt}\">\n"), 2, 80)
+        };
+        for (esc, bel) in [("&#27;", "&#7;"), ("&#x9d;", "&#x9d;")] {
+            for rows in [1, 2] {
+                let clean = sent(&image("", ""), rows);
+                assert_eq!(sent(&image(esc, bel), rows), clean, "{esc:?} {rows}");
+            }
+        }
         // One joined to the character before it is dropped from the middle
         // of a cell.
         let layout = sized("# a\u{200D}\x1b]52;c;QUFB\n", 2, 80);

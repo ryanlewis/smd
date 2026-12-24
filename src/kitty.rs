@@ -453,7 +453,8 @@ fn graphics_reply(buf: &[u8], id: u32) -> Option<String> {
 /// the last.
 fn parse_text_sizing_reply(buf: &[u8]) -> bool {
     let cols = cursor_columns(buf);
-    matches!(cols[..], [a, b, c, ..] if b == a + 2 && c == b + 2)
+    let two_on = |a: u32, b| a.checked_add(2) == Some(b);
+    matches!(cols[..], [a, b, c, ..] if two_on(a, b) && two_on(b, c))
 }
 
 /// The columns in the cursor reports, `CSI row ; col R`, in `buf`.
@@ -654,6 +655,10 @@ mod tests {
             // No cursor reports, or too few.
             b"\x1b[6;34;17t\x1b[?62c",
             b"\x1b[1;1R\x1b[1;3R",
+            // Columns no terminal has.
+            b"\x1b[1;4294967295R\x1b[1;1R\x1b[1;3R\x1b[?62c",
+            b"\x1b[1;1R\x1b[1;3R\x1b[1;4294967295R\x1b[?62c",
+            b"\x1b[1;4294967293R\x1b[1;4294967295R\x1b[1;1R\x1b[?62c",
             b"",
         ];
         for reply in no {

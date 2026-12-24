@@ -80,7 +80,7 @@ fn diff(code: &str) -> Vec<Segments> {
     // Lines left in the current hunk, of the old file and the new.
     let (mut old, mut new) = (0usize, 0usize);
     let mut style = |line: &str| {
-        if old + new > 0 {
+        if old > 0 || new > 0 {
             return match line.chars().next() {
                 Some('+') => {
                     new = new.saturating_sub(1);
@@ -199,6 +199,13 @@ mod tests {
                 Some(Color::Green)
             ]
         );
+    }
+
+    #[test]
+    fn a_hunk_can_say_it_has_any_number_of_lines() {
+        let code = format!("@@ -1,{} +1,1 @@\n--- old note\n", usize::MAX);
+        let lines = highlight(None, "diff", &code).unwrap();
+        assert_eq!(lines[1][0].1.fg, Some(Color::Red));
     }
 
     #[test]

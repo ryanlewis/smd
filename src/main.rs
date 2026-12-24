@@ -64,8 +64,10 @@ Keys:
   PgUp, ctrl-b            scroll a page up
   ctrl-d, ctrl-u          scroll half a page
   g, G, home, end         go to the top or bottom
-  tab, shift-tab          select the next or previous link or checkbox
-  enter                   follow the selected link, or tick the checkbox
+  tab, shift-tab          select the next or previous link, checkbox or
+                          folding title
+  enter                   follow the selected link, tick the checkbox or fold
+                          the title
   x                       tick or untick the selected checkbox
   backspace, H, alt-left  go back
   L, alt-right            go forward
@@ -76,8 +78,8 @@ Keys:
                           that line
   q, esc, ctrl-c          quit
 
-Click a link to follow it, a checkbox to tick it, and the toolbar's buttons to
-go back and forward.
+Click a link to follow it, a checkbox to tick it, a folding title to fold it,
+and the toolbar's buttons to go back and forward.
 The keys can be changed in the config file; see the README.";
 
 /// The name a document read from stdin goes by. Its relative links and

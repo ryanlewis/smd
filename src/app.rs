@@ -369,12 +369,7 @@ impl View {
         let Some(m) = self.search.current.and_then(|i| self.search.matches.get(i)) else {
             return;
         };
-        self.show_rows(self.match_rows(m));
-    }
-
-    /// Scroll as little as brings `rows` into view, or the first of them
-    /// when they do not all fit.
-    fn show_rows(&mut self, rows: std::ops::Range<usize>) {
+        let rows = self.match_rows(m);
         let height = (self.height as usize).max(1);
         if rows.end > self.scroll + height {
             self.scroll = rows.end - height;
@@ -398,34 +393,6 @@ impl View {
             anchor.offset = ((anchor.offset as usize * new + old / 2) / old) as isize;
         }
         self.find(&anchor)
-    }
-
-    /// The lines the selection is on: the first run of them, as a link in the
-    /// header of a table drawn as cards is on every card.
-    fn selected_rows(&self) -> Option<std::ops::Range<usize>> {
-        let cells = self.cells(self.selected.filter(|&s| self.has(s))?);
-        let mut rows = cells.first()?.0..cells.first()?.0;
-        for (row, _) in cells {
-            if row == rows.end {
-                rows.end += 1;
-            }
-        }
-        Some(rows)
-    }
-
-    /// Whether any of the selection is in view.
-    fn selected_seen(&self) -> bool {
-        let view = self.in_view();
-        self.selected_rows()
-            .is_some_and(|rows| rows.start < view.end && view.start < rows.end)
-    }
-
-    /// The selected link, if a link is selected.
-    fn selected_link(&self) -> Option<Link> {
-        match self.selected? {
-            Stop::Link(i) => Some(self.layout.links.get(i)?.link.clone()),
-            Stop::Task(_) | Stop::Fold(_) => None,
-        }
     }
 
     /// Take in images that became ready. Returns true when the view changed.
@@ -461,33 +428,19 @@ impl View {
         self.notice = notice;
     }
 
-    /// Lay the document out again when the width changes, keeping the block at
-    /// the top of the view in place, and the selection when it was in view.
-    /// The current match stays in view when the height changes too.
+    /// Lay the document out again when the size changes, keeping the block at
+    /// the top of the view in place, and the current match when it was in view.
     fn resize(&mut self, width: u16, height: u16) {
         let seen = (width, height) != (self.width, self.height) && self.current_seen();
-        let mut selected_seen = false;
         if width != self.width {
             let (anchor, kept) = (self.anchor(), self.current_match());
             let old_len = self.layout.lines.len().max(1);
-            let link = self.selected_link();
-            selected_seen = self.selected_seen();
             self.width = width;
             self.lay_out(kept);
             let row = anchor.and_then(|a| self.find_rewrapped(a));
             self.scroll = row.unwrap_or(self.scroll * self.layout.lines.len() / old_len);
-            // The links are numbered anew when a heading above turns from an
-            // image into text, so another one may be selected.
-            selected_seen &= self.selected_link() == link;
         }
         self.height = height;
-        self.scroll = self.scroll.min(self.max_scroll());
-        if selected_seen
-            && !self.selected_seen()
-            && let Some(rows) = self.selected_rows()
-        {
-            self.show_rows(rows);
-        }
         self.settle(seen);
     }
 
@@ -3708,67 +3661,6 @@ mod tests {
             let word: usize = top(&v)[1..4].parse().unwrap();
             assert!(word.abs_diff(300) <= off, "w{word} at width {width}");
         }
-    }
-
-    #[test]
-    fn a_resize_keeps_a_selected_link_in_view() {
-        // The link is on the last row in view, and narrower the paragraphs
-        // above it push it out.
-        let md = format!("{}[go](b.md)\n\n{}", long_paragraphs(3, 14), paragraphs(9));
-        let mut v = new_view(&md);
-        v.resize(40, 9);
-        v.scroll = 1;
-        v.selected = Some(Stop::Link(0));
-        assert_eq!(v.cells(Stop::Link(0))[0].0, 9);
-        v.resize(10, 9);
-        assert_eq!(v.cells(Stop::Link(0))[0].0, v.in_view().end - 1);
-        // One out of view does not move the view.
-        v.scroll = 0;
-        v.resize(12, 9);
-        assert_eq!(v.scroll, 0);
-    }
-
-    #[test]
-    fn a_resize_does_not_go_to_another_link_when_a_heading_turns_to_text() {
-        use crate::images::tests::settle;
-        // Drawn as an image the first heading has no link, so the links after
-        // it are numbered one lower than when it is text.
-        let md = format!(
-            "# [one two three four](c.md)\n\n[a](a.md)\n\n{}[b](b.md)\n\n{}",
-            paragraphs(20),
-            paragraphs(20)
-        );
-        let mut v = new_view(&md);
-        v.resize(40, 6);
-        settle(&mut v.images);
-        v.relayout(None);
-        if v.layout.links.len() == 3 {
-            // With no fonts to draw it in, the heading stays text.
-            return;
-        }
-        scroll_to(&mut v, "line 18");
-        v.selected = Some(Stop::Link(1));
-        v.resize(15, 6);
-        assert_eq!(v.layout.links.len(), 3);
-        assert_eq!(top(&v), "line 18");
-    }
-
-    #[test]
-    fn a_table_widened_from_cards_to_a_grid_keeps_the_row_at_the_top() {
-        let rows: String = (0..60)
-            .map(|i| format!("| r{i} | bbbb | cccc | dddd |\n"))
-            .collect();
-        let md = format!("| [a](a.md) | bbbb | cccc | dddd |\n|-|-|-|-|\n{rows}");
-        let mut v = new_view(&md);
-        v.resize(12, 6);
-        v.selected = Some(Stop::Link(0));
-        assert!(v.cells(Stop::Link(0)).len() >= 60, "drawn as cards");
-        scroll_to(&mut v, "r30");
-        v.resize(60, 6);
-        assert_eq!(v.cells(Stop::Link(0)).len(), 1, "drawn as a grid");
-        let lines = &v.layout.lines;
-        let at = lines.iter().position(|l| l.to_string().contains("r30"));
-        assert!(v.scroll.abs_diff(at.unwrap()) <= 3, "scroll {}", v.scroll);
     }
 
     #[test]

@@ -4,20 +4,25 @@
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A fresh, empty folder under the system temp folder, removed on drop.
 #[derive(Debug)]
 pub struct TempDir(PathBuf);
 
 impl TempDir {
-    /// The folder for the test named `name`, which must be unique among the
-    /// tests that run at once. Anything left there by an earlier run is
-    /// removed first; when it cannot be, this panics rather than hand the
-    /// test a folder that is not empty.
+    /// A folder of its own for each call, with `name` in its name to tell
+    /// which test it is from.
     pub fn new(name: &str) -> TempDir {
-        // The process id first: it has no "-", so no two names and ids
-        // give the same folder.
-        let dir = std::env::temp_dir().join(format!("smd-{}-{name}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let (id, n) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        TempDir::at(std::env::temp_dir().join(format!("smd-{id}-{n}-{name}")))
+    }
+
+    /// The folder `dir`. Anything left there by an earlier run with the same
+    /// process id is removed first; when it cannot be, this panics rather
+    /// than hand the test a folder that is not empty.
+    fn at(dir: PathBuf) -> TempDir {
         match std::fs::remove_dir_all(&dir) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                 panic!("cannot empty {}: {err}", dir.display())
@@ -101,12 +106,22 @@ mod tests {
     }
 
     #[test]
+    fn two_folders_with_one_name_are_apart() {
+        let [first, second] = [0, 1].map(|_| TempDir::new("testdir-twice"));
+        std::fs::write(first.join("a.md"), "").unwrap();
+        assert_eq!(std::fs::read_dir(&second).unwrap().count(), 0);
+        drop(second);
+        assert!(first.join("a.md").is_file());
+    }
+
+    #[test]
     fn a_new_folder_starts_empty() {
         let first = TempDir::new("testdir-fresh");
+        let path = first.to_path_buf();
         std::fs::write(first.join("left.md"), "").unwrap();
         // As if an earlier run was killed before it could clean up.
         std::mem::forget(first);
-        let dir = TempDir::new("testdir-fresh");
+        let dir = TempDir::at(path);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
@@ -127,7 +142,7 @@ mod tests {
         }
         let path = first.to_path_buf();
         std::mem::forget(first);
-        let err = std::panic::catch_unwind(|| TempDir::new("testdir-stuck")).unwrap_err();
+        let err = std::panic::catch_unwind(|| TempDir::at(path.clone())).unwrap_err();
         mode(0o755).unwrap();
         std::fs::remove_dir_all(&path).unwrap();
         let said = err.downcast::<String>().unwrap();

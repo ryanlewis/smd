@@ -7,7 +7,8 @@
 //! frame (a tag, a length and that many bytes) and gets a PNG back. A process
 //! drawing a local SVG may first ask for files the SVG names, which smd reads
 //! for it. One that runs into a limit, crashes or answers anything else gives
-//! no image.
+//! no image, except that one that runs out of memory is drawn once more with
+//! more of it, one such SVG at a time.
 //!
 //! The process ends when smd does, however that ends, as its input then ends.
 
@@ -18,9 +19,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::images::{self, Png};
@@ -42,14 +43,12 @@ const CPU: u64 = 15;
 /// When the process ends by itself, in seconds, if smd has not ended it.
 const ALARM: u32 = 30;
 
-/// The memory it may take, in bytes.
-const MEMORY: isize = 1 << 30;
+/// The memory it may take at first, in bytes, and when that was too little.
+const MEMORY: u64 = 256 << 20;
+const MORE_MEMORY: u64 = 5 << 28;
 
 /// The stack it is drawn with. What is not used takes no memory.
 pub const STACK: usize = 128 << 20;
-
-/// The largest answer read: [`images::MAX_PIXELS`] that did not compress.
-const MAX_ANSWER: u64 = 161 << 20;
 
 /// The largest file read for an SVG, and the most for all it names.
 const MAX_FILE: u64 = 64 << 20;
@@ -59,8 +58,10 @@ const MAX_FILES: u64 = 256 << 20;
 const OUT_OF_MEMORY: i32 = 3;
 const FAILED: i32 = 4;
 
-/// The processes running at once.
+/// The processes running at once with [`MEMORY`], and the one with
+/// [`MORE_MEMORY`].
 static RUNNING: Slots = Slots::new();
+static RUNNING_LARGE: Mutex<()> = Mutex::new(());
 
 // From smd: the SVG, or a file it was asked for.
 const WEB: u8 = b'w';
@@ -105,27 +106,54 @@ pub fn draw(svg: Vec<u8>, dir: Option<PathBuf>) -> Result<Png, String> {
         let files = read.as_ref().map(|read| read as &images::Files);
         return Png::new(images::draw_svg(&svg, files)?);
     }
-    let _slot = RUNNING.take();
+    draw_with(command, svg, dir, TIME).map_err(|e| format!("SVG: {e}"))
+}
+
+/// smd, started to draw an SVG with `memory`.
+fn command(memory: u64) -> io::Result<Command> {
     // On Linux this is the smd that is running, even when an upgrade has
     // replaced its file.
     let smd = if cfg!(target_os = "linux") {
-        Ok(PathBuf::from("/proc/self/exe"))
+        PathBuf::from("/proc/self/exe")
     } else {
         // Where smd was started from, which can be relative to its folder.
-        std::env::current_exe().and_then(std::path::absolute)
+        std::path::absolute(std::env::current_exe()?)?
     };
-    let mut command = Command::new(smd.map_err(|e| format!("SVG: {e}"))?);
-    command.arg0(NAME);
-    drawn_by(command, svg, dir, TIME).map_err(|e| format!("SVG: {e}"))
+    let mut command = Command::new(smd);
+    command.arg0(NAME).arg(memory.to_string());
+    Ok(command)
 }
 
-/// The answer of `command`, which is ended if it takes longer than `time`.
-fn drawn_by(
-    mut command: Command,
+/// The picture made by the process `command` starts, which is given a second
+/// try only if it ran out of [`MEMORY`].
+fn draw_with(
+    command: impl Fn(u64) -> io::Result<Command>,
     svg: Vec<u8>,
     dir: Option<PathBuf>,
     time: Duration,
 ) -> io::Result<Png> {
+    let svg: Arc<[u8]> = svg.into();
+    let run = |memory| run(command(memory)?, memory, svg.clone(), dir.clone(), time);
+    // The place is given back before the wait for the other.
+    let slot = RUNNING.take();
+    let first = run(MEMORY)?;
+    drop(slot);
+    if let Some(png) = first {
+        return Ok(png);
+    }
+    let _slot = RUNNING_LARGE.lock().unwrap_or_else(PoisonError::into_inner);
+    run(MORE_MEMORY)?.ok_or(ErrorKind::OutOfMemory.into())
+}
+
+/// The answer of `command`, which is ended if it takes longer than `time`.
+/// None if it ran out of `memory`.
+fn run(
+    mut command: Command,
+    memory: u64,
+    svg: Arc<[u8]>,
+    dir: Option<PathBuf>,
+    time: Duration,
+) -> io::Result<Option<Png>> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -142,33 +170,45 @@ fn drawn_by(
     };
     let mut child = command.spawn()?;
     let pipes = child.stdin.take().zip(child.stdout.take());
+    let most = largest_answer(memory);
     let (tx, rx) = channel();
     let answer = std::thread::Builder::new()
         .name(images::JOB_THREAD.into())
         .spawn(move || {
             let (to, from) = pipes.expect("piped");
-            let _ = tx.send(talk(to, from, &svg, dir.as_deref()));
+            let _ = tx.send(talk(to, from, &svg, dir.as_deref(), most));
         })
         .and_then(|_| {
             let answer = rx.recv_timeout(time);
             answer.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
         });
     kill_group(&mut child);
-    let _ = child.wait();
+    // One that had already ended keeps its own code.
+    let status = child.wait();
+    if answer.is_err() && status.is_ok_and(|s| s.code() == Some(OUT_OF_MEMORY)) {
+        return Ok(None);
+    }
     let png = Png::new(answer?).map_err(io::Error::other)?;
     if png.pixels() > images::MAX_PIXELS as u64 {
         return Err(ErrorKind::InvalidData.into());
     }
-    Ok(png)
+    Ok(Some(png))
+}
+
+/// The most bytes a process with `memory` answers with. With [`MORE_MEMORY`]
+/// it is enough for [`images::MAX_PIXELS`] that do not compress.
+fn largest_answer(memory: u64) -> u64 {
+    memory / 8
 }
 
 /// Send the SVG, and any files asked for when there is a `dir`, until the
-/// picture comes.
+/// picture comes, in at most `most` bytes.
 fn talk(
     mut to: impl Write,
     mut from: impl Read,
     svg: &[u8],
     dir: Option<&Path>,
+    most: u64,
 ) -> io::Result<Vec<u8>> {
     let mut hello = [0; HELLO.len()];
     from.read_exact(&mut hello)?;
@@ -178,7 +218,7 @@ fn talk(
     send(&mut to, if dir.is_some() { LOCAL } else { WEB }, svg)?;
     let mut left = MAX_FILES;
     loop {
-        match (receive(&mut from, MAX_ANSWER)?, dir) {
+        match (receive(&mut from, most)?, dir) {
             ((PNG, png), _) => return Ok(png),
             ((FILE, href), Some(dir)) => {
                 let href = String::from_utf8_lossy(&href);
@@ -240,9 +280,10 @@ pub fn serve() -> ! {
     }
     // Before the limits, which leave no more files to open.
     images::svg_fonts();
-    if !limit(CPU) {
+    let memory = std::env::args().nth(1).and_then(|n| n.parse().ok());
+    let Some(memory) = memory.filter(|&memory| limit(CPU, memory)) else {
         end(FAILED);
-    }
+    };
     let (tx, rx) = channel();
     let drawing = std::thread::Builder::new()
         .stack_size(STACK)
@@ -259,9 +300,14 @@ pub fn serve() -> ! {
                 (tag == FOUND).then_some(data)
             };
             let files: Option<&images::Files> = if mode == LOCAL { Some(&files) } else { None };
-            let sent =
-                images::draw_svg(&svg, files).is_ok_and(|png| send(&mut out, PNG, &png).is_ok());
-            end(if sent { 0 } else { FAILED });
+            let Ok(png) = images::draw_svg(&svg, files) else {
+                end(FAILED);
+            };
+            if png.len() as u64 > largest_answer(memory) {
+                end(OUT_OF_MEMORY);
+            }
+            let sent = send(&mut out, PNG, &png);
+            end(if sent.is_ok() { 0 } else { FAILED });
         });
     if drawing.is_err() || io::stdout().write_all(HELLO).is_err() {
         end(FAILED);
@@ -314,9 +360,9 @@ fn close_inherited() -> io::Result<()> {
     Ok(())
 }
 
-/// Limit this process to `cpu` seconds of processor time and [`MEMORY`],
-/// and let it open or write no files. False if that fails.
-fn limit(cpu: u64) -> bool {
+/// Limit this process to `cpu` seconds of processor time and `memory`
+/// bytes, and let it open or write no files. False if that fails.
+fn limit(cpu: u64, memory: u64) -> bool {
     let limit = |what, most: u64| {
         let mut limit = libc::rlimit {
             rlim_cur: 0,
@@ -332,10 +378,10 @@ fn limit(cpu: u64) -> bool {
             libc::setrlimit(what, &limit) == 0
         }
     };
-    COUNTING.store(true, Ordering::Relaxed);
-    // For memory that is not allocated through [`Memory`]. macOS has no such
-    // limit.
-    let mapped = !cfg!(target_os = "linux") || limit(libc::RLIMIT_AS, 2 * MEMORY as u64);
+    MOST.store(memory as isize, Ordering::Relaxed);
+    // For memory that is not allocated through [`Memory`], with room for
+    // stacks. macOS has no such limit.
+    let mapped = !cfg!(target_os = "linux") || limit(libc::RLIMIT_AS, memory + (1 << 30));
     mapped
         && limit(libc::RLIMIT_CPU, cpu)
         && limit(libc::RLIMIT_CORE, 0)
@@ -344,17 +390,17 @@ fn limit(cpu: u64) -> bool {
 }
 
 /// The system's allocator, which in a process that draws an SVG counts what
-/// is allocated and ends the process past [`MEMORY`].
+/// is allocated and ends the process past its limit.
 pub struct Memory;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
+/// The most bytes that may be allocated at once, or 0 to count none.
+static MOST: AtomicIsize = AtomicIsize::new(0);
 static USED: AtomicIsize = AtomicIsize::new(0);
 
 /// Count `size` more bytes, or fewer when it is negative.
 fn count(size: isize) {
-    if COUNTING.load(Ordering::Relaxed)
-        && USED.fetch_add(size, Ordering::Relaxed).saturating_add(size) > MEMORY
-    {
+    let most = MOST.load(Ordering::Relaxed);
+    if most != 0 && USED.fetch_add(size, Ordering::Relaxed).saturating_add(size) > most {
         end(OUT_OF_MEMORY);
     }
 }
@@ -400,7 +446,8 @@ mod tests {
     fn stand_in(script: &str, dir: Option<PathBuf>, time: Duration) -> io::Result<Png> {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
-        drawn_by(command, b"<svg/>".to_vec(), dir, time)
+        let svg = b"<svg/>".as_slice().into();
+        Ok(run(command, MORE_MEMORY, svg, dir, time)?.expect("no exit code 3"))
     }
 
     /// A script that prints `bytes`.
@@ -447,7 +494,7 @@ mod tests {
         assert!(answer(HELLO, &frame(b'x', &png(4, 3))).is_err());
         assert!(answer(HELLO, &good[..good.len() - 1]).is_err());
         // Refused for its length, before any of it is read.
-        let claim = [&[PNG][..], &(MAX_ANSWER + 1).to_le_bytes()].concat();
+        let claim = [&[PNG][..], &(largest_answer(MORE_MEMORY) + 1).to_le_bytes()].concat();
         assert_eq!(answer(HELLO, &claim), Err(ErrorKind::InvalidData));
     }
 
@@ -456,7 +503,7 @@ mod tests {
         assert!(stand_in("kill -SEGV $$", None, LONG).is_err());
         assert!(stand_in("exit 1", None, LONG).is_err());
         let gone = Command::new("/no/such/program");
-        assert!(drawn_by(gone, Vec::new(), None, LONG).is_err());
+        assert!(run(gone, MEMORY, [].into(), None, LONG).is_err());
     }
 
     #[test]
@@ -472,6 +519,80 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         std::thread::sleep(Duration::from_secs(2));
         assert!(!dir.join("late").exists());
+    }
+
+    /// What [`draw_with`] gives when sh runs `small` for the first try and
+    /// `large` for the second, and how many it ran.
+    fn tries(small: &str, large: &str) -> (io::Result<Png>, usize) {
+        let ran = std::cell::Cell::new(0);
+        let command = |memory| {
+            ran.set(ran.get() + 1);
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", if memory == MEMORY { small } else { large }]);
+            Ok(command)
+        };
+        let answer = draw_with(command, Vec::new(), None, Duration::from_secs(5));
+        (answer, ran.get())
+    }
+
+    fn picture() -> String {
+        print(&[HELLO, &frame(PNG, &png(4, 3))].concat()) + WAIT
+    }
+
+    #[test]
+    fn only_a_process_out_of_memory_is_given_a_second_try() {
+        let (first, ran) = tries(&picture(), "exit 1");
+        assert!(first.is_ok() && ran == 1);
+        // Its code is seen every time, though smd also kills what it started.
+        for _ in 0..50 {
+            let (second, ran) = tries("exit 3", &picture());
+            assert!(second.is_ok() && ran == 2, "{second:?} {ran}");
+        }
+        let (neither, ran) = tries("exit 3", "exit 3");
+        assert_eq!(neither.unwrap_err().kind(), ErrorKind::OutOfMemory);
+        assert_eq!(ran, 2);
+        for other in [
+            "exit 1",
+            "kill -XCPU $$",
+            "kill -SEGV $$",
+            "echo rubbish",
+            "sleep 9",
+        ] {
+            let (answer, ran) = tries(other, &picture());
+            assert!(answer.is_err() && ran == 1, "{other}: {ran}");
+        }
+    }
+
+    #[test]
+    fn large_svgs_wait_for_each_other_and_small_ones_do_not() {
+        let dir = TempDir::new("svg-large");
+        let path = |name: &str| dir.join(name).display().to_string();
+        // Fails if another runs, and ends when the test says so.
+        let large = format!(
+            "mkdir '{0}' || exit 1; until [ -e '{1}' ]; do sleep 0.01; done; rmdir '{0}'; {2}",
+            path("running"),
+            path("go"),
+            picture()
+        );
+        std::thread::scope(|scope| {
+            let all: Vec<_> = (0..6)
+                .map(|_| scope.spawn(|| tries("exit 3", &large).0.is_ok()))
+                .collect();
+            let started = Instant::now();
+            while !dir.join("running").exists() {
+                assert!(started.elapsed() < LONG);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // More than there are places.
+            for _ in 0..8 {
+                assert!(tries(&picture(), "exit 1").0.is_ok());
+            }
+            assert!(dir.join("running").exists() && !all.iter().any(|t| t.is_finished()));
+            std::fs::write(dir.join("go"), "").unwrap();
+            for large in all {
+                assert!(large.join().unwrap());
+            }
+        });
     }
 
     #[test]
@@ -547,20 +668,20 @@ mod tests {
         }
         end_quietly();
         close_inherited().unwrap();
-        assert!(limit(1));
+        const MOST: usize = 64 << 20;
+        assert!(limit(1, MOST as u64));
         match case.as_str() {
             "memory" => {
-                let held: Vec<Vec<u8>> =
-                    (0..(2 * MEMORY) >> 20).map(|_| vec![0; 1 << 20]).collect();
+                let held: Vec<Vec<u8>> = (0..(2 * MOST) >> 20).map(|_| vec![0; 1 << 20]).collect();
                 std::hint::black_box(held);
             }
             "within" => {
                 // What is given back does not count.
                 for _ in 0..8 {
-                    std::hint::black_box(vec![0u8; MEMORY as usize / 2]);
+                    std::hint::black_box(vec![0u8; MOST / 2]);
                 }
                 let mut grown = std::hint::black_box(vec![0u8; 1 << 20]);
-                grown.reserve_exact(MEMORY as usize / 2);
+                grown.reserve_exact(MOST / 2);
                 std::hint::black_box(grown);
                 end(7);
             }

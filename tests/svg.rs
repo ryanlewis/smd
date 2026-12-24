@@ -29,8 +29,14 @@ const RED: &str = "<rect width='5' height='3' fill='red'/>";
 
 /// The process that draws an SVG, started as smd starts it.
 fn drawer() -> Child {
+    drawer_with(256 << 20)
+}
+
+/// [`drawer`] with `memory` bytes to use.
+fn drawer_with(memory: u64) -> Child {
     Command::new(SMD)
         .arg0("smd-svg")
+        .arg(memory.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -105,6 +111,20 @@ fn an_svg_is_drawn() {
     let picture = [top, top, bottom, bottom].concat();
     assert_eq!(pixels(&png), ((4, 4), picture));
     assert_eq!(ended(&mut child), Some(0));
+}
+
+#[test]
+fn one_that_needs_more_memory_ends_with_a_code_of_its_own() {
+    // 4 megapixels, so 16 MB before it is a PNG.
+    let large = svg(1000, 1000, "");
+    let mut child = drawer_with(16 << 20);
+    hello(&mut child);
+    send(&mut child, b'w', large.as_bytes());
+    assert_eq!(ended(&mut child), Some(3));
+    let mut child = drawer();
+    hello(&mut child);
+    send(&mut child, b'w', large.as_bytes());
+    assert_eq!(receive(&mut child).0, b'p');
 }
 
 #[test]

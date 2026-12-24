@@ -444,7 +444,7 @@ fn sized_heading(
         let mut cells: Vec<heading::SizedCell> = Vec::new();
         for span in line.spans {
             for piece in drawn_pieces(&span.content) {
-                let w = piece.width();
+                let w = drawn_width(piece);
                 spans.push(Span::styled(piece.to_string(), span.style));
                 if w > 0 {
                     spans.push(Span::styled(" ".repeat((s - 1) * w), span.style));
@@ -494,14 +494,14 @@ fn sized_heading(
 /// are laid out one by one, as [`sized_heading`] does.
 fn sized_width(line: &Line) -> usize {
     let pieces = line.spans.iter().flat_map(|s| drawn_pieces(&s.content));
-    pieces.map(|p| p.width()).sum()
+    pieces.map(drawn_width).sum()
 }
 
 /// The most columns any one piece of `lines` takes at the size of text.
 fn widest_piece(lines: &[Line]) -> usize {
     let spans = lines.iter().flat_map(|l| &l.spans);
     let pieces = spans.flat_map(|s| drawn_pieces(&s.content));
-    pieces.map(|p| p.width()).max().unwrap_or(0)
+    pieces.map(drawn_width).max().unwrap_or(0)
 }
 
 /// `s` in the pieces each drawn as one character: [`clusters`], with
@@ -1736,6 +1736,16 @@ mod tests {
     }
 
     #[test]
+    fn a_link_in_a_sized_heading_after_a_sound_mark_is_where_it_is_drawn() {
+        let layout = sized("# ﾊﾟﾊﾟ [link](x.md)\n", 2, 60);
+        let l = sized_texts(&layout)
+            .into_iter()
+            .find(|c| c.2 == "l")
+            .unwrap();
+        assert_eq!(layout.links[0].cells[0], (0, l.0..l.0 + 8));
+    }
+
+    #[test]
     fn a_mark_after_emphasis_stays_with_its_character() {
         let layout = sized("# *e*\u{301}x\n", 2, 40);
         let texts: Vec<String> = sized_texts(&layout).into_iter().map(|c| c.2).collect();
@@ -2739,8 +2749,9 @@ mod tests {
     #[test]
     fn a_code_panel_broken_before_a_wide_character_is_searched_without_its_filler() {
         // One column is left for "界", so the panel fills it with a space.
-        // An emoji and its skin tone take the two columns they are drawn in.
-        for start in ["xxxx", "👍🏽", "👍🏽xx"] {
+        // An emoji and its skin tone, and a sound mark, take the columns they
+        // are drawn in.
+        for start in ["xxxx", "👍🏽", "👍🏽xx", "ｶﾞx"] {
             let doc = parse(&format!("```\n{start}xxxxx界\n```\n"));
             let layout = layout(&doc, 10, &no_images(), Some(BG), None);
             assert_eq!(crate::search::find("x界", &layout, &doc).len(), 1);

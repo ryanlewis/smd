@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use syntect::parsing::SyntaxSet;
@@ -445,7 +446,7 @@ fn sized_heading(
         let mut cells: Vec<heading::SizedCell> = Vec::new();
         for span in line.spans {
             for piece in drawn_pieces(&span.content) {
-                let w = piece.width();
+                let w = drawn_width(piece);
                 spans.push(Span::styled(piece.to_string(), span.style));
                 if w > 0 {
                     spans.push(Span::styled(" ".repeat((s - 1) * w), span.style));
@@ -495,14 +496,14 @@ fn sized_heading(
 /// are laid out one by one, as [`sized_heading`] does.
 fn sized_width(line: &Line) -> usize {
     let pieces = line.spans.iter().flat_map(|s| drawn_pieces(&s.content));
-    pieces.map(|p| p.width()).sum()
+    pieces.map(drawn_width).sum()
 }
 
 /// The most columns any one piece of `lines` takes at the size of text.
 fn widest_piece(lines: &[Line]) -> usize {
     let spans = lines.iter().flat_map(|l| &l.spans);
     let pieces = spans.flat_map(|s| drawn_pieces(&s.content));
-    pieces.map(|p| p.width()).max().unwrap_or(0)
+    pieces.map(drawn_width).max().unwrap_or(0)
 }
 
 /// `s` in the pieces each drawn as one character: [`clusters`], with
@@ -551,16 +552,16 @@ fn frontmatter(
     };
     // The widest key that fits in a third of the view.
     let most = width.saturating_sub(spans_width(rest)) / 3;
-    let keys = props.iter().map(|(k, _)| k.width());
+    let keys = props.iter().map(|(k, _)| drawn_width(k));
     let column = keys.filter(|&w| w <= most).max().unwrap_or(0);
     let under = with(rest, Span::raw(" ".repeat(column + 2)));
     for (i, (key, value)) in props.iter().enumerate() {
         let prefix = if i == 0 { first } else { rest };
-        let key_first = if key.width() > column {
+        let key_first = if drawn_width(key) > column {
             preformatted(key, dim, width, prefix, rest, layout);
             under.clone()
         } else {
-            let pad = column - key.width() + 2;
+            let pad = column - drawn_width(key) + 2;
             with(
                 prefix,
                 Span::styled(format!("{key}{}", " ".repeat(pad)), dim),
@@ -646,7 +647,7 @@ fn fold_title(
         && let Some(line) = ctx.layout.lines.get(row)
     {
         let from = column(spans_width(first));
-        let to = column(line.width());
+        let to = column(spans_width(&line.spans));
         ctx.layout.folds.push(FoldSpot {
             at,
             open,
@@ -1220,15 +1221,14 @@ fn code_panel(
 /// which is moved on past it.
 fn expand_tabs(text: &str, col: &mut usize) -> String {
     let mut out = String::new();
-    for c in text.chars() {
-        if c == '\t' {
+    for (i, part) in text.split('\t').enumerate() {
+        if i > 0 {
             let n = TAB_WIDTH - *col % TAB_WIDTH;
             out.extend(std::iter::repeat_n(' ', n));
             *col += n;
-        } else {
-            out.push(c);
-            *col += c.width().unwrap_or(0);
         }
+        out.push_str(part);
+        *col += drawn_width(part);
     }
     out
 }
@@ -1282,7 +1282,7 @@ impl<'a> Lines<'a> {
     }
 
     fn push(&mut self, s: &str, style: Style) {
-        self.used += s.width();
+        self.used += drawn_width(s);
         match self.current.last_mut() {
             Some(last) if last.style == style => last.content.to_mut().push_str(s),
             _ => self.current.push(Span::styled(s.to_string(), style)),
@@ -1314,7 +1314,7 @@ impl<'a> Lines<'a> {
         space: Option<(Style, Option<usize>)>,
         spots: &mut [LinkSpot],
     ) {
-        let width: usize = segments.iter().map(|(s, ..)| s.width()).sum();
+        let width: usize = segments.iter().map(|(s, ..)| drawn_width(s)).sum();
         if let Some((style, link)) = space {
             if self.used + 1 + width > self.avail() {
                 self.finish();
@@ -1327,7 +1327,7 @@ impl<'a> Lines<'a> {
         for (s, style, link) in segments {
             if breaking {
                 for piece in clusters(s) {
-                    if self.break_before(piece.width()) {
+                    if self.break_before(drawn_width(piece)) {
                         self.joins.push(self.join(false));
                     }
                     self.push_link(piece, *style, *link, spots);
@@ -1364,7 +1364,7 @@ impl<'a> Lines<'a> {
             let end = self
                 .pad
                 .map(|_| column(spans_width(self.prefix()) + self.used));
-            if self.break_before(piece.width()) {
+            if self.break_before(drawn_width(piece)) {
                 let join = self.join(false);
                 self.joins.push(Join { end, ..join });
             }
@@ -1445,6 +1445,18 @@ pub(crate) fn clusters(s: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The columns `s` is drawn in, a cluster at a time, as ratatui places it.
+/// Measured as a whole it can be fewer: lam and alef count as the one letter a
+/// font joins them into, but each takes a cell.
+pub(crate) fn drawn_width(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.bytes().filter(|b| !b.is_ascii_control()).count();
+    }
+    let span = Span::raw(s);
+    let clusters = span.styled_graphemes(Style::default());
+    clusters.map(|c| usize::from(c.symbol.cell_width())).sum()
+}
+
 fn emit(prefix: &[Span<'static>], content: Vec<Span<'static>>, out: &mut Vec<Line<'static>>) {
     let mut spans = prefix.to_vec();
     if content.is_empty() {
@@ -1470,7 +1482,7 @@ fn with(prefix: &[Span<'static>], span: Span<'static>) -> Vec<Span<'static>> {
 }
 
 fn spans_width(spans: &[Span]) -> usize {
-    spans.iter().map(|s| s.content.width()).sum()
+    spans.iter().map(|s| drawn_width(&s.content)).sum()
 }
 
 /// Column `x` as a terminal column. One further right than a terminal can
@@ -1542,15 +1554,15 @@ mod tests {
         assert_eq!(sized_texts(&layout), want);
         let rows: Vec<usize> = layout.sized.iter().map(|l| l.row).collect();
         assert_eq!(rows, [0, 2]);
-        // Ten of the sequence, measured as 20 columns but taking 40, wrap
-        // as late as they fit, at 19 columns.
+        // Ten of the sequence, four columns each, wrap where one more would
+        // not fit in the 21 there are.
         let layout = sized(&format!("# {}\n", "🏻\u{200D}🇫🇧".repeat(10)), 2, 42);
         let widths: Vec<usize> = layout
             .sized
             .iter()
             .map(|l| l.cells.iter().map(|c| usize::from(c.width)).sum())
             .collect();
-        assert_eq!(widths, [19, 17, 4]);
+        assert_eq!(widths, [20, 20]);
     }
 
     /// `layout` drawn by `draw_sized` in `area` of a buffer `screen` wide,
@@ -1734,6 +1746,16 @@ mod tests {
         assert_eq!(sized_texts(&layout), want);
         // Three flag letters: a pair, then one alone.
         assert_eq!(drawn_pieces("🇬🇧🇫"), ["🇬🇧", "🇫"]);
+    }
+
+    #[test]
+    fn a_link_in_a_sized_heading_after_a_sound_mark_is_where_it_is_drawn() {
+        let layout = sized("# ﾊﾟﾊﾟ [link](x.md)\n", 2, 60);
+        let l = sized_texts(&layout)
+            .into_iter()
+            .find(|c| c.2 == "l")
+            .unwrap();
+        assert_eq!(layout.links[0].cells[0], (0, l.0..l.0 + 8));
     }
 
     #[test]
@@ -2493,6 +2515,70 @@ mod tests {
         );
     }
 
+    /// The text drawn on each line of `layout`, a cell at a time.
+    fn drawn_cells(layout: &Layout, width: u16) -> Vec<Vec<String>> {
+        let lines = layout.lines.iter();
+        let cells = lines.map(|line| {
+            // Room to draw past the edge.
+            let mut buf = Buffer::empty(Rect::new(0, 0, width * 2, 1));
+            buf.set_line(0, 0, line, width * 2);
+            buf.content.iter().map(|c| c.symbol().to_string()).collect()
+        });
+        cells.collect()
+    }
+
+    /// Lam followed by alef, which unicode-width counts as the one letter
+    /// a font joins them into, and a terminal draws in two cells.
+    const LAM_ALEF: &str = "\u{644}\u{627}";
+
+    #[test]
+    fn lam_alef_wraps_and_links_by_the_cells_it_is_drawn_in() {
+        let words = [LAM_ALEF; 12].join(" ");
+        let md = format!("{words} [{LAM_ALEF}](b.md) [end](c.md)\n");
+        for width in 8..60 {
+            let layout = render(&parse(&md), width, &no_images());
+            let cells = drawn_cells(&layout, width);
+            for line in &cells {
+                let past: String = line[usize::from(width)..].concat();
+                assert_eq!(past.trim(), "", "width {width}: {line:?}");
+            }
+            for (spot, text) in layout.links.iter().zip([LAM_ALEF, "end"]) {
+                let (row, cols) = spot.cells[0].clone();
+                let cols = usize::from(cols.start)..usize::from(cols.end);
+                assert_eq!(cells[row][cols].concat(), text, "width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tab_stops_where_the_text_before_it_is_drawn() {
+        for text in ["ab", "\u{1b}[1mab", LAM_ALEF, "ｶﾞ", "👍🏽", "日本語"] {
+            let mut col = 0;
+            let expanded = expand_tabs(&format!("{text}\t|"), &mut col);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 12, 1));
+            buf.set_string(0, 0, expanded, Style::new());
+            let bar = buf.content.iter().position(|c| c.symbol() == "|").unwrap();
+            assert_eq!(bar % TAB_WIDTH, 0, "{text}");
+            assert_eq!(bar + 1, col, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_table_keeps_its_borders_in_line_whatever_its_characters() {
+        for text in [LAM_ALEF, "ｶﾞ", "a\u{1b}b"] {
+            let md = format!("| a | b |\n|---|---|\n| {text} {text} | [x](x.md) |\n| c | d |\n");
+            let layout = render(&parse(&md), 40, &no_images());
+            let cells = drawn_cells(&layout, 40);
+            let borders = |row: &[String]| -> Vec<usize> {
+                (0..row.len()).filter(|&i| row[i] == "│").collect()
+            };
+            assert_eq!(borders(&cells[1]).len(), 3);
+            assert_eq!(borders(&cells[3]), borders(&cells[1]), "{text}");
+            let (row, cols) = layout.links[0].cells[0].clone();
+            assert_eq!(cells[row][usize::from(cols.start)], "x", "{text}");
+        }
+    }
+
     #[test]
     fn a_wide_table_wraps_to_the_width_left_by_its_prefix() {
         assert_eq!(
@@ -2756,8 +2842,9 @@ mod tests {
     #[test]
     fn a_code_panel_broken_before_a_wide_character_is_searched_without_its_filler() {
         // One column is left for "界", so the panel fills it with a space.
-        // An emoji and its skin tone take the two columns they are drawn in.
-        for start in ["xxxx", "👍🏽", "👍🏽xx"] {
+        // An emoji and its skin tone, and a sound mark, take the columns they
+        // are drawn in.
+        for start in ["xxxx", "👍🏽", "👍🏽xx", "ｶﾞx"] {
             let doc = parse(&format!("```\n{start}xxxxx界\n```\n"));
             let layout = layout(&doc, 10, &no_images(), Some(BG), None);
             assert_eq!(crate::search::find("x界", &layout).len(), 1);

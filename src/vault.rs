@@ -7,6 +7,7 @@
 //! one nearest the linking note winning when several share it. A file outside
 //! any vault looks up wiki links in its own folder and those below it.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -19,6 +20,10 @@ use crate::html::{self, Piece};
 /// The most files indexed, so a file outside a vault in a huge folder does
 /// not walk the whole disk.
 const MAX_FILES: usize = 50_000;
+
+/// The most files and folders walked again when a wiki link is not found.
+/// More would make each try at such a link slow.
+const MAX_AGAIN: usize = 10_000;
 
 /// Folders never looked in.
 const SKIP: &[&str] = &[".obsidian", ".git", ".trash", "node_modules", "target"];
@@ -45,8 +50,11 @@ pub enum Target {
 pub struct Vault {
     /// The folder wiki links are looked up in.
     pub root: PathBuf,
-    /// Lower-cased file name to every file with it, made on first use.
-    index: OnceLock<HashMap<String, Vec<PathBuf>>>,
+    /// Lower-cased file name to every file with it, and how many folders were
+    /// read for it, made on first use.
+    index: OnceLock<(HashMap<String, Vec<PathBuf>>, usize)>,
+    /// Whether a file in the index was found to be gone.
+    stale: Cell<bool>,
 }
 
 impl Vault {
@@ -61,6 +69,7 @@ impl Vault {
         Vault {
             root,
             index: OnceLock::new(),
+            stale: Cell::new(false),
         }
     }
 
@@ -68,6 +77,30 @@ impl Vault {
     /// moving to it.
     pub fn holds(&self, file: &Path) -> bool {
         folder(file).starts_with(&self.root)
+    }
+
+    /// Look at the files anew the next time a wiki link is followed.
+    pub fn refresh(&mut self) {
+        self.index = OnceLock::new();
+        self.stale.set(false);
+    }
+
+    /// Whether a wiki link led past a file that is gone, which may have moved
+    /// nearer than the one it led to.
+    pub fn stale(&self) -> bool {
+        self.stale.get()
+    }
+
+    /// `refresh` after a wiki link may have been led wrong, unless the vault is
+    /// a large one. Returns whether it did.
+    pub fn look_again(&mut self) -> bool {
+        let small = self.index.get().is_none_or(|(files, folders)| {
+            files.values().map(Vec::len).sum::<usize>() + folders <= MAX_AGAIN
+        });
+        if small {
+            self.refresh();
+        }
+        small
     }
 
     /// Where `link`, in the note at `from`, leads.
@@ -140,9 +173,15 @@ impl Vault {
         let base = file.rsplit('/').next().unwrap_or(&file).to_lowercase();
         let suffix = format!("/{}", file.to_lowercase());
         let found = self.index().get(&base)?;
-        let matching = found
-            .iter()
-            .filter(|p| !file.contains('/') || lower(p).ends_with(&suffix));
+        // One may be gone since the files were looked at.
+        let matching = found.iter().filter(|p| {
+            let named = !file.contains('/') || lower(p).ends_with(&suffix);
+            let there = named && p.is_file();
+            if named && !there {
+                self.stale.set(true);
+            }
+            there
+        });
         nearest(matching, from)
     }
 
@@ -158,8 +197,8 @@ impl Vault {
     }
 
     fn index(&self) -> &HashMap<String, Vec<PathBuf>> {
-        self.index
-            .get_or_init(|| index_files(&self.root, MAX_FILES).0)
+        let index = || index_files(&self.root, MAX_FILES);
+        &self.index.get_or_init(index).0
     }
 
     /// Point every wiki-embedded image at its file in the vault, so it loads
@@ -949,6 +988,29 @@ mod tests {
             vault.follow(&wiki("Kept"), &home),
             note(v.path("kept/Kept.md"), None)
         );
+    }
+
+    #[test]
+    fn a_deleted_note_does_not_hide_another_of_its_name() {
+        let files = ["a/HOME.md", "a/Plan.md", "b/Plan.md"];
+        let v = TempVault::empty("vault-hidden", &files);
+        let home = v.path("a/HOME.md");
+        let vault = Vault::for_file(&home);
+        assert_eq!(vault.wiki("Plan", &home), Some(v.path("a/Plan.md")));
+        std::fs::remove_file(v.path("a/Plan.md")).unwrap();
+        assert_eq!(vault.wiki("Plan", &home), Some(v.path("b/Plan.md")));
+    }
+
+    #[test]
+    fn a_large_vault_is_not_walked_again_for_a_link_that_is_not_found() {
+        let v = TempVault::empty("vault-again", &["HOME.md"]);
+        let mut vault = Vault::for_file(&v.path("HOME.md"));
+        for (folders, again) in [(MAX_AGAIN - 1, true), (MAX_AGAIN, false)] {
+            let one = HashMap::from([("home.md".into(), vec![v.path("HOME.md")])]);
+            vault.index = OnceLock::from((one, folders));
+            assert_eq!(vault.look_again(), again);
+            assert_eq!(vault.index.get().is_none(), again);
+        }
     }
 
     #[test]

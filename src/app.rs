@@ -5965,7 +5965,7 @@ mod tests {
             "\u{200d}\u{1b}TYPED",
             "\u{1b}\u{200d}TYPED",
         ];
-        let _sized = crate::heading::DrawnHere::new(crate::heading::Drawn::Sized);
+        crate::heading::DRAWN_HERE.set(Some(crate::heading::Drawn::Sized));
         let (first, dir) = browser("fuzz-out", &[("main.md", ""), ("b.md", "# Heading\n")]);
         let path = first.path;
         let make = |rng: &mut fuzz::Rng| {

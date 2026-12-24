@@ -252,7 +252,7 @@ fn again(name: &str, seed: u64) -> String {
 /// wrongly: `cases` of them, as many as `SMD_FUZZ_SECS` gives time for, or
 /// the one `SMD_FUZZ_SEED` names. Fails with the smallest input found for
 /// each place that panicked.
-pub fn run<T: Input, C: Fn(&mut Rng, &T)>(cases: u64, make: impl Fn(&mut Rng) -> T, check: C) {
+pub fn run<T: Input>(cases: u64, make: impl Fn(&mut Rng) -> T, check: impl Fn(&mut Rng, &T)) {
     hook();
     let (secs, only) = (var("SMD_FUZZ_SECS"), var("SMD_FUZZ_SEED"));
     let clock = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
@@ -260,10 +260,9 @@ pub fn run<T: Input, C: Fn(&mut Rng, &T)>(cases: u64, make: impl Fn(&mut Rng) ->
         Some(_) => clock().map_or(0, |d| d.as_micros() as u64),
         None => 0,
     });
-    // The test `check` was written in. Its thread has no name of its own when
-    // tests run one at a time.
-    let name = std::any::type_name::<C>().trim_end_matches("::{{closure}}");
-    let name = name.split_once("::").map_or(name, |(_, name)| name);
+    // Each test runs on a thread named after it.
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("fuzz_");
     let (now, seeds) = channel();
     if secs.is_some() {
         let name = name.to_string();

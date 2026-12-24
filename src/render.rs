@@ -376,6 +376,7 @@ fn contents(
             summary,
             open,
             blocks: inner,
+            ..
         } => {
             let at = block.span.start;
             let style = Style::default();
@@ -2693,6 +2694,21 @@ mod tests {
             .map(|p| (p.cols, p.rows))
             .collect();
         assert_eq!(sizes, [(40, 8)]);
+    }
+
+    #[test]
+    fn an_image_among_html_paragraphs_shows_as_markdown_without_graphics() {
+        for md in [
+            "> <p>one</p>\n> <p><img src=\"a.png\"></p>\n> <p>two</p>\n",
+            "<p>one</p>\r\n<p><img src=\"a.png\"></p>\r\n<p>two</p>\r\n",
+            "  <p>one</p>\n<p><img src=\"a.png\"></p>\n<p>two</p>\n",
+        ] {
+            let doc = doc::parse(md);
+            let layout = render(&doc, 40, &Images::text());
+            let shown: Vec<String> = layout.lines.iter().map(Line::to_string).collect();
+            let image = |l: &String| l.trim_start_matches("│ ") == "![](a.png)";
+            assert!(shown.iter().any(image), "{md:?}: {shown:?}");
+        }
     }
 
     #[test]

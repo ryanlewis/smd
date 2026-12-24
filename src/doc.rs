@@ -4,6 +4,7 @@
 //! block (a figure, or a heading) for an image and still reach its source.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -22,6 +23,10 @@ pub struct Document {
     /// the source each is at: footnote `n`, `fn:n`, and its first
     /// reference, `fnref:n`.
     pub anchors: Vec<(String, usize)>,
+    /// The `id` of each HTML tag and the `name` of each `<a>`, with the byte
+    /// in the source the tag is at, in order. Those in footnotes are left
+    /// out.
+    pub names: Vec<(String, usize)>,
 }
 
 impl Document {
@@ -32,6 +37,50 @@ impl Document {
             .find(|(n, _)| n == name)
             .map(|&(_, at)| at)
     }
+
+    /// The start of the block to show for an HTML tag at `at` in the source:
+    /// the one the tag is in or on the last line of, or else the next one.
+    pub fn block_start(&self, at: usize) -> Option<usize> {
+        self.start_among(&self.blocks.iter().collect::<Vec<_>>(), at)
+    }
+
+    /// The outermost block that starts at `start` in the source.
+    pub fn starting(&self, start: usize) -> Option<&Block> {
+        let mut left: Vec<&Block> = self.blocks.iter().rev().collect();
+        while let Some(block) = left.pop() {
+            if block.span.start == start {
+                return Some(block);
+            }
+            left.extend(block.inner().into_iter().rev());
+        }
+        None
+    }
+
+    fn start_among(&self, blocks: &[&Block], at: usize) -> Option<usize> {
+        // Blocks from one HTML block may share a span, or be in another's.
+        let holders = blocks.iter().filter(|b| b.holds(at));
+        if let Some(block) = holders.min_by_key(|b| Reverse(b.span.start)) {
+            let inner = block.inner();
+            // Before the first block in it, the tag may be in its title.
+            if inner.first().is_none_or(|b| b.span.start > at) {
+                return Some(block.span.start);
+            }
+            if let Some(start) = self.start_among(&inner, at) {
+                return Some(start.max(block.span.start));
+            }
+        }
+        // The text of a tight list item leaves out a tag at either end of it.
+        let before = &self.source.as_bytes()[..at];
+        let line = before
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        let found = |b: &&&Block| {
+            let same_line = line < b.span.end && b.span.end <= at;
+            b.span.start >= at || (same_line && b.inner().is_empty())
+        };
+        blocks.iter().find(found).map(|b| b.span.start)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +88,26 @@ pub struct Block {
     pub kind: BlockKind,
     /// Byte range of the block in `Document::source`.
     pub span: Range<usize>,
+}
+
+impl Block {
+    /// Whether the byte `at` of the source is in this block.
+    pub fn holds(&self, at: usize) -> bool {
+        let closed = matches!(self.kind, BlockKind::Details { end, .. } if end <= at);
+        self.span.contains(&at) && !closed
+    }
+
+    /// The blocks inside this one, in order. An embedded note's are not.
+    pub fn inner(&self) -> Vec<&Block> {
+        match &self.kind {
+            BlockKind::Quote(blocks)
+            | BlockKind::Callout { blocks, .. }
+            | BlockKind::Details { blocks, .. } => blocks.iter().collect(),
+            BlockKind::List { items, .. } => items.iter().flat_map(|i| &i.blocks).collect(),
+            BlockKind::Definition { definitions, .. } => definitions.iter().flatten().collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +158,9 @@ pub enum BlockKind {
     Details {
         summary: Vec<Inline>,
         open: bool,
+        /// Where its `</details>` ends in the source. The span can go on past
+        /// it, to the end of the HTML.
+        end: usize,
         blocks: Vec<Block>,
     },
     /// A block the graphics layer will draw as an image. Until it does, the
@@ -910,6 +982,8 @@ struct Builder<'a> {
     /// Each footnote's definition by folded label: its blocks and where it
     /// is. A label defined twice keeps the first.
     definitions: HashMap<String, (Vec<Block>, Range<usize>)>,
+    /// The names of HTML tags read so far, for [`Document::names`].
+    names: Vec<(String, usize)>,
 }
 
 /// A style or link opened and not yet closed.
@@ -1117,6 +1191,7 @@ impl<'a> Builder<'a> {
             numbered: Vec::new(),
             numbers: HashMap::new(),
             definitions: HashMap::new(),
+            names: Vec::new(),
         }
     }
 
@@ -1132,6 +1207,21 @@ impl<'a> Builder<'a> {
             source: self.source.to_string(),
             blocks,
             anchors,
+            names: self.names,
+        }
+    }
+
+    /// Note the names of the tags in `html`, each of which is `at` a place in
+    /// the source.
+    fn note_names(&mut self, html: &str, at: impl Fn(&html::Tag) -> usize) {
+        let note = |f: &Frame| matches!(f.kind, FrameKind::Footnote(_));
+        if self.stack.iter().any(note) {
+            return;
+        }
+        for tag in html::open_tags(html) {
+            let name = tag.attr("name").filter(|_| tag.name == "a");
+            let names = tag.attr("id").into_iter().chain(name);
+            (self.names).extend(names.map(|n| (n.to_string(), at(&tag))));
         }
     }
 
@@ -1255,6 +1345,12 @@ impl<'a> Builder<'a> {
     }
 
     fn event(&mut self, event: Event, range: Range<usize>) {
+        // Those in a table too, whose contents are skipped.
+        if let Event::InlineHtml(html) = &event
+            && !in_comment(&self.comments, &range)
+        {
+            self.note_names(html, |_| range.start);
+        }
         if self.skipped(&event, &range) {
             return;
         }
@@ -1625,6 +1721,7 @@ impl<'a> Builder<'a> {
                 let kind = BlockKind::Details {
                     summary,
                     open,
+                    end: span.end,
                     blocks: frame.blocks,
                 };
                 self.push_nested(kind, span.start..span.end.max(end));
@@ -1769,6 +1866,8 @@ impl<'a> Builder<'a> {
     /// block that folds, holding the blocks up to its `</details>`, with its
     /// `<summary>` as the title. Any other block is kept as its source.
     fn html_block(&mut self, html: &str, span: Range<usize>) {
+        let source = self.source;
+        self.note_names(html, |tag| tag_offset(source, tag, 0, html, &span));
         let pieces = html::without_comments(html::pieces(html));
         let fold_tag = |p: &Piece| matches!(p, Piece::Tag(t) if matches!(t.name.as_str(), "details" | "summary"));
         let details = pieces.iter().any(fold_tag);

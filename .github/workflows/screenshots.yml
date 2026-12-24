@@ -32,12 +32,6 @@ env:
 
 jobs:
   kitty:
-    strategy:
-      matrix:
-        units: [1, 4, 16]
-        run: [a, b]
-    env:
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.units }}
     # A fixed image, not ubuntu-latest: the Mesa and X packages it brings
     # draw the window.
     runs-on: ubuntu-26.04
@@ -52,7 +46,6 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --release
-      - run: strip -o /tmp/s target/release/smd && echo "SIZE $(stat -c %s /tmp/s) GZ $(gzip -9c /tmp/s | wc -c)"
       - run: sudo tests/screenshots/install.sh
       - run: tests/screenshots/capture.sh target/release/smd "$RUNNER_TEMP/screenshots"
       # Also after a failed capture, so the artifact has diffs for the notes

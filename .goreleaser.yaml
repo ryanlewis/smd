@@ -14,7 +14,7 @@ builds:
     flags:
       - --release
       - --locked
-    # Makes the binary about a tenth smaller but takes much longer to build, so
+    # Makes the binary about a tenth smaller but takes longer to build, so
     # it is set here and not in Cargo.toml.
     env:
       - CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1

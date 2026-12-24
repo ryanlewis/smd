@@ -202,23 +202,27 @@ impl View {
     }
 
     /// Scroll to the anchor named `wanted`, such as a footnote, or else the
-    /// heading it leads to, opening any shut fold around it. Returns false
-    /// when there is neither.
+    /// heading or named HTML tag it leads to, opening any shut fold around
+    /// it. Returns false when there is none.
     pub fn jump_to_heading(&mut self, wanted: &str) -> bool {
         let anchor = self.doc.anchor(wanted.trim_start_matches('#'));
-        let heading = || vault::find_heading(&self.doc.source, &self.doc.blocks, wanted, true);
+        let heading = || vault::find_heading(&self.doc, wanted, true);
         let Some(at) = anchor.or_else(heading) else {
             return false;
         };
         self.open_folds_around(at);
         let blocks = &self.layout.blocks;
+        let starting = |at: usize| blocks.iter().find(|b| b.span.start == at);
         let block = match anchor {
             // The innermost block the anchor is in.
             Some(_) => blocks.iter().rfind(|b| b.span.contains(&at)),
-            None => blocks.iter().find(|b| b.span.start == at),
+            None => starting(at).or_else(|| starting(self.doc.block_start(at)?)),
         };
         if let Some(b) = block {
             self.scroll = b.rows.start.min(self.max_scroll());
+        } else if anchor.is_none() {
+            // The name of an HTML tag with nothing after it.
+            self.scroll = self.max_scroll();
         }
         true
     }
@@ -840,13 +844,10 @@ impl View {
     fn open_folds_around(&mut self, at: usize) {
         loop {
             let layout = &self.layout;
-            let shut = layout.folds.iter().find(|f| {
-                !f.open
-                    && layout
-                        .blocks
-                        .iter()
-                        .any(|b| b.span.start == f.at && b.span.contains(&at))
-            });
+            let shut = layout
+                .folds
+                .iter()
+                .find(|f| !f.open && self.doc.starting(f.at).is_some_and(|b| b.holds(at)));
             let Some(fold) = shut else {
                 return;
             };
@@ -3585,6 +3586,191 @@ mod tests {
         assert_eq!(row(&b), "three");
     }
 
+    /// The first line with text on it from the top of a 40x5 view of `md`
+    /// gone to `name`. Paragraphs follow, so any line can be at the top.
+    fn at_name(md: &str, name: &str) -> String {
+        let mut v = new_view(&format!("{0}{md}\n\n{0}", paragraphs(10)));
+        v.resize(40, 5);
+        assert!(v.jump_to_heading(name), "{name} in {md:?}");
+        let mut shown = v.layout.lines[v.scroll..].iter().map(|l| l.to_string());
+        let line = shown.find(|l| !l.trim_matches([' ', '│']).is_empty());
+        line.unwrap_or_default()
+    }
+
+    #[test]
+    fn jump_to_a_named_html_tag() {
+        for (md, line) in [
+            ("<a name=\"x\"></a>\n\n## Next", "Next"),
+            ("## <a id='x'></a>C#", "C#"),
+            ("<a name=\"x\"></a>\n## Under", "Under"),
+            ("- one\n- <a name=\"x\"></a>two\n- three", "• two"),
+            ("- one\n- two <a name=\"x\"></a>\n- three", "• two"),
+            (
+                "- one\n\n  <p><a name=\"x\"></a></p>\n\n  two\n\n- three",
+                "  two",
+            ),
+            ("> one\n>\n> <p><a name=\"x\"></a></p>\n>\n> two", "│ two"),
+            ("> one\n>\n> <p><a name=\"x\"></a></p>\n\ntwo", "two"),
+            (
+                "> <p>é\n> é</p><p>é</p>\n> <p><a name=\"x\"></a>two</p>",
+                "│ é é",
+            ),
+            // An HTML block of several paragraphs is shown from its top.
+            (
+                "<p>one</p>\n<p><a name=\"x\"></a>two</p>\n<p>three</p>",
+                "one",
+            ),
+            ("<p>one <a name=\"x\"></a></p>\n<p>two</p>", "one"),
+            (
+                "<div align=\"center\"><a name=\"x\"></a></div>",
+                "<div align=\"center\"><a name=\"x\"></a></di",
+            ),
+            ("<h1 id=\"x\">Title</h1>", "<h1 id=\"x\">Title</h1>"),
+            (
+                "<details id=\"x\"><summary>S</summary>\n\nin\n\n</details>",
+                "▾ S",
+            ),
+            (
+                "<details><summary><a name=\"x\"></a>S</summary>\n\nin\n\n</details>",
+                "▾ S",
+            ),
+            (
+                "<details><summary>S</summary>\n\none\n\n<a name=\"x\"></a>two\n\n</details>",
+                "  two",
+            ),
+            (
+                "<details><summary>S</summary>\n<p>one</p>\n<p id=\"y\">two</p>\n<p><a name=\"x\"></a>three</p>\n</details>",
+                "▾ S",
+            ),
+            (
+                "<div>a</div>\n<details><summary>S</summary></details>\n<div id=\"x\">b</div>",
+                "<div>a</div>",
+            ),
+            // Footnotes are drawn at the end, wherever they are written.
+            (
+                "<p><a id=\"x\"></a></p>\n\n[^1]: A note.\n\n## Section\n\nText[^1]",
+                "Section",
+            ),
+        ] {
+            assert_eq!(at_name(md, "x"), line, "{md:?}");
+        }
+        // One in a table goes to the table.
+        assert!(at_name("| a |\n|---|\n| <a name=\"x\"></a>b |", "x").starts_with('┌'));
+        let mut v = new_view(
+            "`<a name=\"x\">` <!-- <a name=\"x\"> --> %%<a name=\"x\">%% <b name=\"x\">\n",
+        );
+        assert!(!v.jump_to_heading("x"));
+    }
+
+    #[test]
+    fn jump_to_a_name_with_nothing_after_it_goes_to_the_end() {
+        let mut v = new_view(&format!("{}<p><a id=\"x\"></a></p>\n", paragraphs(10)));
+        v.resize(20, 5);
+        assert!(v.jump_to_heading("x"));
+        assert_eq!(v.scroll, v.max_scroll());
+    }
+
+    #[test]
+    fn what_looks_like_a_tag_in_a_script_is_not_a_name() {
+        for tag in ["script", "style", "textarea"] {
+            let md = format!("<{tag}>\n'<a name=\"usage\"></a>';\n</{tag}>\n\n## Usage");
+            assert_eq!(at_name(&md, "usage"), "Usage", "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_heading_in_a_footnote_comes_after_those_in_the_body() {
+        let md = "Text[^1]\n\n[^1]: Note\n\n    ## Usage\n\n## Usage\n\nbody";
+        let doc = parse(md);
+        let body = md.rfind("## Usage");
+        assert_eq!(vault::find_heading(&doc, "#Usage", true), body);
+        assert_eq!(vault::find_heading(&doc, "usage", true), body);
+    }
+
+    #[test]
+    fn a_name_opens_only_the_folds_it_is_in() {
+        let two = "<details id=\"q1\"><summary>Q1</summary>A1</details>\n\
+                   <details id=\"q2\"><summary>Q2</summary>A2</details>";
+        let then = |next: &str| {
+            format!("<details><summary>S</summary>\n\nlong body\n\n</details>\n{next}")
+        };
+        for (md, name, line, open) in [
+            (two, "q1", "▾ Q1", vec![true, false]),
+            (two, "q2", "▾ Q2", vec![false, true]),
+            (
+                &format!("<div>a</div>\n{two}"),
+                "q2",
+                "▾ Q2",
+                vec![false, true],
+            ),
+            (
+                &format!("{two}\n<p id=\"x\">b</p>"),
+                "x",
+                "▸ Q1",
+                vec![false, false],
+            ),
+            (
+                &then("<h2 id=\"x\">Next</h2>"),
+                "x",
+                "<h2 id=\"x\">Next</h2>",
+                vec![false],
+            ),
+            (&then("<a id=\"x\"></a>\n\nNext"), "x", "Next", vec![false]),
+            (
+                &format!("> {}", then("<h2 id=\"x\">é</h2>").replace('\n', "\n> ")),
+                "x",
+                "│ <h2 id=\"x\">é</h2>",
+                vec![false],
+            ),
+            (
+                "<a id=\"x\"></a>\n\n<details><summary>S</summary>\n\nin\n\n</details>",
+                "x",
+                "▸ S",
+                vec![false],
+            ),
+        ] {
+            let md = format!("{0}{md}\n\n{0}", paragraphs(10));
+            let mut v = new_view(&md);
+            v.resize(40, 5);
+            assert!(v.jump_to_heading(name), "{name} in {md:?}");
+            let shown = v.layout.lines[v.scroll..].iter().map(|l| l.to_string());
+            let first = shown
+                .into_iter()
+                .find(|l| !l.trim_matches([' ', '│']).is_empty());
+            assert_eq!(first.as_deref(), Some(line), "{name} in {md:?}");
+            let folds: Vec<bool> = v.layout.folds.iter().map(|f| f.open).collect();
+            assert_eq!(folds, open, "{name} in {md:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_drawn_before_a_heading_in_a_footnote_wins() {
+        let md = "Text[^1]\n\n[^1]: Note <a id=\"note\"></a>\n\n    ## Usage\n\nbody\n\n\
+                  <a name=\"usage\"></a>Name";
+        let doc = parse(md);
+        let name = md.find("<a name");
+        assert_eq!(vault::find_heading(&doc, "usage", true), name);
+        // Names in footnotes are not read.
+        assert_eq!(vault::find_heading(&doc, "note", true), None);
+    }
+
+    #[test]
+    fn a_name_or_a_heading_wins_by_which_is_first_and_the_heading_for_a_wiki_link() {
+        let name = "<a name=\"faq\"></a>Name\n\n";
+        let (first, last) = (
+            format!("{name}{}# FAQ", paragraphs(3)),
+            format!("# FAQ\n\n{}{name}", paragraphs(3)),
+        );
+        assert_eq!(at_name(&first, "faq"), "Name");
+        assert_eq!(at_name(&last, "faq"), "FAQ");
+        assert_eq!(at_name(&first, "#faq"), "FAQ");
+        assert_eq!(at_name(&last, "#faq"), "FAQ");
+        assert_eq!(at_name(name, "#faq"), "Name");
+        // A heading that only matches loosely does not win.
+        let loose = "# v1.10\n\n<a name=\"v1-10\"></a>Name";
+        assert_eq!(at_name(loose, "v1-10"), "Name");
+    }
+
     #[test]
     fn jump_to_a_heading_in_a_shut_callout_opens_it() {
         let md = format!(
@@ -3935,12 +4121,9 @@ mod tests {
             ("Two\\\nLines\n===\n\n# Two\n", "two lines", "Two"),
         ] {
             let doc = parse(md);
-            let found = vault::find_heading(&doc.source, &doc.blocks, wanted, true);
+            let found = vault::find_heading(&doc, wanted, true);
             assert_eq!(found, md.find(at), "{md:?}");
-            assert_eq!(
-                vault::find_heading(&doc.source, &doc.blocks, "missing", true),
-                None
-            );
+            assert_eq!(vault::find_heading(&doc, "missing", true), None);
         }
     }
 

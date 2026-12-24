@@ -142,6 +142,24 @@ pub fn without_comments(mut pieces: Vec<Piece<'_>>) -> Vec<Piece<'_>> {
     pieces
 }
 
+/// The opening tags in `html`. What looks like one in a `<script>`, `<style>`
+/// or `<textarea>` is text.
+pub fn open_tags(html: &str) -> Vec<Tag<'_>> {
+    let mut tags: Vec<Tag> = Vec::new();
+    // Whether the last of the tags opened one of those, not yet closed.
+    let mut text = false;
+    for piece in pieces(html) {
+        let Piece::Tag(t) = piece else { continue };
+        if text {
+            text = !(t.close && tags.last().is_some_and(|open| open.name == t.name));
+        } else if !t.close {
+            text = matches!(t.name.as_str(), "script" | "style" | "textarea");
+            tags.push(t);
+        }
+    }
+    tags
+}
+
 /// The tag at the start of `s`, if one is there.
 fn tag(s: &str) -> Option<Tag<'_>> {
     let body = s.strip_prefix('<')?;

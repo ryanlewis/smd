@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod pty;
@@ -231,7 +232,9 @@ fn it_holds_no_file_it_was_not_given() {
 struct Screen {
     smd: Child,
     master: OwnedFd,
-    seen: Vec<u8>,
+    /// All smd has written. It is read all the time, as on macOS a process
+    /// does not end until the terminal has read what it wrote.
+    seen: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Screen {
@@ -261,39 +264,39 @@ impl Screen {
                 Ok(())
             });
         }
-        Screen {
-            smd: command.spawn().unwrap(),
+        let smd = command.spawn().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = File::from(master.try_clone().unwrap());
+        let screen = Screen {
+            smd,
             master,
-            seen: Vec::new(),
-        }
+            seen: seen.clone(),
+        };
+        std::thread::spawn(move || {
+            let mut chunk = [0; 65536];
+            while let Ok(n @ 1..) = terminal.read(&mut chunk) {
+                seen.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        });
+        screen
     }
 
-    /// Read what smd writes until it holds `text`.
-    fn wait_for(&mut self, text: &str) {
-        let mut terminal = File::from(self.master.try_clone().unwrap());
-        let deadline = Instant::now() + LONG;
+    /// Wait until smd has written `text`.
+    fn wait_for(&self, text: &str) {
+        let started = Instant::now();
         while !self.shows(text) {
-            assert!(Instant::now() < deadline, "no {text:?} in {}", self.text());
-            let mut pfd = libc::pollfd {
-                fd: self.master.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one valid pollfd for the duration of the call.
-            if unsafe { libc::poll(&mut pfd, 1, 50) } > 0 {
-                let mut chunk = [0; 65536];
-                let n = terminal.read(&mut chunk).unwrap_or(0);
-                self.seen.extend_from_slice(&chunk[..n]);
-            }
+            assert!(started.elapsed() < LONG, "no {text:?} in {}", self.text());
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
     fn shows(&self, text: &str) -> bool {
-        self.seen.windows(text.len()).any(|w| w == text.as_bytes())
+        let seen = self.seen.lock().unwrap();
+        seen.windows(text.len()).any(|w| w == text.as_bytes())
     }
 
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.seen)
+        String::from_utf8_lossy(&self.seen.lock().unwrap())
             .escape_debug()
             .to_string()
     }
@@ -304,7 +307,7 @@ impl Screen {
     }
 
     /// Answer smd's questions as a terminal that draws images does.
-    fn answer(&mut self) {
+    fn answer(&self) {
         self.wait_for("\x1b[c");
         self.write("\x1b[6;16;8t\x1b_Gi=31;OK\x1b\\\x1b[?62c");
     }
@@ -437,7 +440,7 @@ fn drawing(name: &str) -> (Screen, Vec<u32>) {
         std::fs::write(dir.join(&file), svg(2000 + i, 1000, "")).unwrap();
         note += &format!("![large]({file})\n\n");
     }
-    let mut screen = Screen::new(Path::new(SMD), &dir, &note, &[]);
+    let screen = Screen::new(Path::new(SMD), &dir, &note, &[]);
     screen.answer();
     let started = Instant::now();
     loop {

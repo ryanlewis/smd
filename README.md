@@ -14,7 +14,7 @@ A sexy markdown reader for the terminal that draws mermaid diagrams, maths and h
 - **Tables.** A table wider than the pane wraps its cells. A table with too many columns to wrap well is shown as one card per row, with a `Header: value` line for each cell.
 - **Links and notes.** Follow links with the keyboard or the mouse, with a back and forward toolbar. Links to other notes open in smd, and Obsidian wiki links work.
 - **Obsidian and GitHub syntax.** Callouts and GitHub alerts, which can fold; embedded notes; frontmatter as a panel of properties; `==highlights==`, `#tags` and hidden `%%comments%%`; footnotes; definition lists; and `:emoji:` shortcodes. See [Links and Obsidian notes](#links-and-obsidian-notes).
-- **HTML.** The common HTML in READMEs is read: `<br>`, `<kbd>`, `<sub>`, `<sup>`, `<b>`, `<i>`, `<a href>`, `<img>`, and `<details>`, which folds. Comments are hidden. Other HTML is shown as dim source.
+- **HTML.** The common HTML in READMEs is read: `<p>`, `<br>`, `<kbd>`, `<sub>`, `<sup>`, `<b>`, `<i>`, `<u>`, `<s>`, `<a>`, `<img>`, and `<details>`, which folds. Comments are hidden. Other tags are shown as they are written, and a block of other HTML as dim source.
 - **Punctuation.** Straight quotes, `--`, `---` and `...` are drawn as curly quotes, en and em dashes and an ellipsis, except in code.
 - **Live reload.** smd reloads the file when it changes on disk.
 
@@ -149,7 +149,7 @@ smd also asks whether the terminal has the [text sizing protocol](https://sw.kov
 
 When the terminal runs on the same machine as smd, images are passed to it through shared memory, which is faster for large images than sending them through the terminal. Over ssh, or when the terminal cannot read shared memory, they are sent through the terminal as before. smd removes any shared memory the terminal did not read when it quits, crashes, or is stopped with `kill` (SIGTERM or SIGINT) or by its terminal closing (SIGHUP). On those signals it also puts the terminal back as it was. If smd is stuck writing to a terminal that has stopped reading, it removes the shared memory and ends a second later, or at once on a second signal. A third ends it with SIGKILL. Started under `nohup`, smd ignores SIGHUP, but it still ends, and removes the shared memory, when its terminal closes.
 
-smd is developed on macOS, and its tests run on Linux.
+smd runs on macOS and Linux, and its tests run on both.
 
 ## Install
 
@@ -203,7 +203,7 @@ smd does not bundle fonts. It draws headings with fonts from the system: a bold 
 
 A heading with a character none of the fonts has, or an emoji that needs shaping (a flag, a skin tone, a joined family), is shown as text.
 
-Diagram labels and text in SVG images use Trebuchet MS or Verdana on macOS, and DejaVu Sans or Liberation Sans on Linux; monospace SVG text uses the monospace font above. Text in a script these fonts lack, such as Chinese or Japanese, and emoji are drawn as boxes. With none of the fonts, smd guesses how wide diagram labels are, and long ones may be cut short.
+Diagram labels and text in SVG images use Trebuchet MS or Verdana on macOS, and DejaVu Sans or Liberation Sans on Linux; monospace SVG text uses the monospace font above. Text in a script these fonts lack, such as Chinese or Japanese, and emoji are drawn as boxes. With none of the fonts, a diagram is shown as its source.
 
 ## Usage
 
@@ -288,7 +288,7 @@ smd shows images from the web (http and https) only when `remote_images = true` 
 
 ### Reloading
 
-smd reloads the file when it changes on disk, including when an editor saves by renaming a new file over it. Press `r` to reload it by hand. If the file is deleted, smd keeps showing the last version and says so on the bottom row.
+smd reloads the file when it changes on disk, including when an editor saves by renaming a new file over it. Press `r` to reload it by hand, which also loads the images in it that have changed. If the file is deleted, smd keeps showing the last version and says so on the bottom row.
 
 ## Config
 
@@ -345,6 +345,8 @@ back = ["backspace", "h"]
 ```
 
 `code_background` is also used with `--no-graphics`.
+
+Drawn diagrams are kept in `~/.cache/smd/mermaid` (or `$XDG_CACHE_HOME/smd/mermaid`; `~/Library/Caches/smd/mermaid` on macOS), up to 100 MB in all, and the least recently used go first. To change the limit, set the environment variable `SMD_MERMAID_CACHE_MAX` to a number of bytes.
 
 The actions and their default keys:
 

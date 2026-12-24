@@ -4860,7 +4860,13 @@ paragraph @51..57
             let Some((front, span)) = frontmatter(source) else {
                 return;
             };
-            let written = source.get(span).expect("a span on characters").trim_end();
+            let (written, after) = source.split_at(span.end);
+            let after = after.trim_start_matches([' ', '\t']);
+            assert!(
+                after.is_empty() || after.starts_with(['\n', '\r']),
+                "stops before {after:?}"
+            );
+            let written = written.trim_end();
             let marks = ["---", "+++", "..."];
             assert!(
                 marks.iter().any(|m| written.ends_with(m)),

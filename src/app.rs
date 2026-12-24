@@ -31,7 +31,7 @@ use crate::help;
 use crate::highlight;
 use crate::images::{self, Images};
 use crate::kitty;
-use crate::render::{Layout, render_folds};
+use crate::render::{BlockRows, Layout, render_folds};
 use crate::search::{self, Search};
 use crate::theme;
 use crate::vault::{self, Target, Vault};
@@ -120,6 +120,7 @@ pub enum Go {
 
 /// The block at the top of the view, found again after the document is laid
 /// out anew so the view stays on the same content.
+#[derive(Clone)]
 struct Anchor {
     /// Where the block starts in the source.
     start: usize,
@@ -128,6 +129,10 @@ struct Anchor {
     rank: usize,
     /// The top line's offset from the block's first line.
     offset: isize,
+    /// How many lines the offset is a place in, as `View::lines_around`
+    /// gives them, and the width they were laid out for.
+    lines: usize,
+    width: u16,
 }
 
 impl Anchor {
@@ -156,6 +161,24 @@ fn moved(at: usize, old: &str, new: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// The selected link, checkbox or folding title, found again after the
+/// document is laid out anew. Its index may be another's by then, as the
+/// links in a heading go when it is drawn as an image.
+struct Picked {
+    stop: Stop,
+    /// The innermost block it is in.
+    block: Anchor,
+    /// How many of its kind come before it in that block.
+    nth: usize,
+}
+
+/// Which of the things the reader is on were in view, to keep them there.
+#[derive(Clone, Copy)]
+struct Seen {
+    selected: bool,
+    current: bool,
 }
 
 impl View {
@@ -273,37 +296,51 @@ impl View {
 
     /// `relayout`, with the match the reader is on given by `kept`, as
     /// `current_match` gives it.
-    /// A current match that was in view and is pushed out of it is brought
-    /// back into view.
+    /// A current match or a selection that was in view and is pushed out of
+    /// it is brought back into view.
     fn relayout_keeping(&mut self, anchor: Option<Anchor>, kept: Option<(Anchor, usize)>) {
-        let seen = self.current_seen();
+        let seen = self.seen();
         if self.width > 0 {
-            self.lay_out(kept);
-            if let Some(row) = anchor.and_then(|a| self.find(&a)) {
-                self.scroll = row;
-            }
+            self.lay_out(anchor, kept);
         }
         self.settle(seen);
     }
 
-    /// Lay the document out at the view's width, with the match `kept`
-    /// names current, as `refresh_search` takes it.
-    fn lay_out(&mut self, kept: Option<(Anchor, usize)>) {
+    /// Lay the document out at the view's width, with `anchor` back in its
+    /// place, the same selection, and the match `kept` names current, as
+    /// `refresh_search` takes it.
+    fn lay_out(&mut self, anchor: Option<Anchor>, kept: Option<(Anchor, usize)>) {
+        let picked = self.picked();
         self.highlighted = highlight::ready().is_some();
         self.layout = render_folds(&self.doc, self.width, &self.images, &self.flipped);
         let headings = self.layout.headings.iter();
         let wanted = headings.map(|h| (images::Key(h.name.clone()), h.job()));
         self.images.want_laid_out(wanted.collect());
         self.refresh_search(kept);
+        self.selected = picked.and_then(|p| self.pick(&p));
+        if let Some(row) = anchor.and_then(|a| self.find(&a)) {
+            self.scroll = row;
+        }
     }
 
     /// Keep the scroll and the selection within a new layout, and bring
-    /// back into view a current match that was `seen` before it.
-    fn settle(&mut self, seen: bool) {
+    /// back into view what was `seen` before it. The current match goes
+    /// last, so it is in view when there is not room for both.
+    fn settle(&mut self, seen: Seen) {
         self.scroll = self.scroll.min(self.max_scroll());
         self.selected = self.selected.filter(|&s| self.has(s));
-        if seen && !self.current_seen() {
+        if seen.selected && !self.selected_seen() {
+            self.show_selected();
+        }
+        if seen.current && !self.current_seen() {
             self.show_current();
+        }
+    }
+
+    fn seen(&self) -> Seen {
+        Seen {
+            selected: self.selected_seen(),
+            current: self.current_seen(),
         }
     }
 
@@ -328,11 +365,32 @@ impl View {
             start,
             rank,
             offset,
+            lines: self.lines_around(&blocks[index], offset < 0).len(),
+            width: self.width,
         }
     }
 
+    /// The lines an anchor's offset is a place in: those of `block`, or when
+    /// the offset is `above` it, those between it and the block before it or
+    /// the start of the one it is in, such as a blank line or a title.
+    fn lines_around(&self, block: &BlockRows, above: bool) -> std::ops::Range<usize> {
+        let start = block.rows.start;
+        if !above {
+            return block.rows.clone();
+        }
+        let before = self.layout.blocks.iter().map(|b| &b.rows);
+        let edges = before.filter(|rows| rows.start < start).map(|rows| {
+            if rows.end <= start {
+                rows.end
+            } else {
+                rows.start
+            }
+        });
+        edges.max().unwrap_or(0)..start
+    }
+
     /// The block `anchor` names in the layout.
-    fn block(&self, anchor: &Anchor) -> Option<&crate::render::BlockRows> {
+    fn block(&self, anchor: &Anchor) -> Option<&BlockRows> {
         self.layout
             .blocks
             .iter()
@@ -346,12 +404,76 @@ impl View {
     fn current_match(&self) -> Option<(Anchor, usize)> {
         let i = self.search.current?;
         let row = self.search.matches.get(i)?.row;
-        let blocks = &self.layout.blocks;
-        let index = blocks.iter().rposition(|b| b.rows.contains(&row))?;
+        let index = self.innermost(row)?;
         // Matches are in row order, and the current one is in the block.
-        let start = blocks[index].rows.start;
+        let start = self.layout.blocks[index].rows.start;
         let nth = i - self.search.matches.partition_point(|m| m.row < start);
         Some((self.anchor_of(index, 0), nth))
+    }
+
+    /// The innermost block that holds `row`, as its index in the layout.
+    fn innermost(&self, row: usize) -> Option<usize> {
+        let blocks = &self.layout.blocks;
+        blocks.iter().rposition(|b| b.rows.contains(&row))
+    }
+
+    /// What is selected, to `pick` in a new layout.
+    fn picked(&self) -> Option<Picked> {
+        let stop = self.selected.filter(|&s| self.has(s))?;
+        let index = self.innermost(self.cells(stop).first()?.0)?;
+        let of_kind = self.in_block(stop, &self.layout.blocks[index]);
+        Some(Picked {
+            stop,
+            block: self.anchor_of(index, 0),
+            nth: of_kind.iter().position(|&s| s == stop)?,
+        })
+    }
+
+    /// The stop `picked` names in the layout, if it is still there.
+    fn pick(&self, picked: &Picked) -> Option<Stop> {
+        let of_kind = self.in_block(picked.stop, self.block(&picked.block)?);
+        of_kind.get(picked.nth).copied()
+    }
+
+    /// The stops of the same kind as `stop` that start in `block`, in
+    /// document order.
+    fn in_block(&self, stop: Stop, block: &BlockRows) -> Vec<Stop> {
+        let (count, of_kind): (_, fn(usize) -> Stop) = match stop {
+            Stop::Link(_) => (self.layout.links.len(), Stop::Link),
+            Stop::Task(_) => (self.layout.tasks.len(), Stop::Task),
+            Stop::Fold(_) => (self.layout.folds.len(), Stop::Fold),
+        };
+        let starts_in = |&s: &Stop| {
+            let cells = self.cells(s);
+            cells.first().is_some_and(|c| block.rows.contains(&c.0))
+        };
+        (0..count).map(of_kind).filter(starts_in).collect()
+    }
+
+    /// Whether any of the selection is in view.
+    fn selected_seen(&self) -> bool {
+        let view = self.in_view();
+        self.selected
+            .filter(|&s| self.has(s))
+            .is_some_and(|s| self.cells(s).iter().any(|c| view.contains(&c.0)))
+    }
+
+    /// Scroll as little as brings all of the selection into view, or its
+    /// nearest line when it does not fit, as a link in the header of a table
+    /// drawn as cards is on every card.
+    fn show_selected(&mut self) {
+        let Some(stop) = self.selected else {
+            return;
+        };
+        let rows: Vec<usize> = self.cells(stop).iter().map(|c| c.0).collect();
+        let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+            return;
+        };
+        if last - first < self.height as usize {
+            self.show_rows(first..last + 1);
+        } else if let Some(&row) = rows.iter().min_by_key(|row| row.abs_diff(self.scroll)) {
+            self.show_rows(row..row + 1);
+        }
     }
 
     /// Whether any of the current match is in view.
@@ -365,7 +487,12 @@ impl View {
         let Some(m) = self.search.current.and_then(|i| self.search.matches.get(i)) else {
             return;
         };
-        let rows = self.match_rows(m);
+        self.show_rows(self.match_rows(m));
+    }
+
+    /// Scroll as little as brings `rows` into view, or the first of them
+    /// when they do not fit.
+    fn show_rows(&mut self, rows: std::ops::Range<usize>) {
         let height = (self.height as usize).max(1);
         if rows.end > self.scroll + height {
             self.scroll = rows.end - height;
@@ -375,8 +502,19 @@ impl View {
 
     /// The top line that puts `anchor` back where it was: the same offset into
     /// its block. A block that got shorter keeps the view on its last line.
+    /// At another width the text wraps to another number of lines, so it is
+    /// the line as far through them, to the nearest one.
     fn find(&self, anchor: &Anchor) -> Option<usize> {
         let b = self.block(anchor)?;
+        if anchor.width != self.width {
+            let above = anchor.offset < 0;
+            let lines = self.lines_around(b, above);
+            let from = if above { anchor.lines } else { 0 };
+            let old = from.saturating_add_signed(anchor.offset);
+            let of = anchor.lines.max(1);
+            let new = (old * lines.len() + of / 2) / of;
+            return Some(lines.start + new.min(lines.len().saturating_sub(1)));
+        }
         let last = b.rows.len().saturating_sub(1) as isize;
         Some(b.rows.start.saturating_add_signed(anchor.offset.min(last)))
     }
@@ -414,18 +552,24 @@ impl View {
         self.notice = notice;
     }
 
-    /// Lay the document out again when the size changes, keeping roughly the
-    /// same part of it in view, and the current match when it was in view.
+    /// Lay the document out again when the size changes, keeping the block at
+    /// the top of the view in place, and the selection and the current match
+    /// when they were in view. A view at the very bottom stays there.
     fn resize(&mut self, width: u16, height: u16) {
-        let seen = (width, height) != (self.width, self.height) && self.current_seen();
+        if (width, height) == (self.width, self.height) {
+            return;
+        }
+        let seen = self.seen();
+        let at_bottom = self.scroll > 0 && self.scroll >= self.max_scroll();
         if width != self.width {
-            let kept = self.current_match();
-            let old_len = self.layout.lines.len().max(1);
+            let (anchor, kept) = (self.anchor(), self.current_match());
             self.width = width;
-            self.lay_out(kept);
-            self.scroll = self.scroll * self.layout.lines.len() / old_len;
+            self.lay_out(anchor, kept);
         }
         self.height = height;
+        if at_bottom {
+            self.scroll = self.max_scroll();
+        }
         self.settle(seen);
     }
 
@@ -1039,7 +1183,11 @@ struct Visited {
     piped: bool,
     doc: Rc<Document>,
     scroll: usize,
-    selected: Option<Stop>,
+    /// The block at the top of the view, as the window may be another width
+    /// by then; `scroll` is for when it is gone from the note.
+    anchor: Option<Anchor>,
+    selected: Option<Picked>,
+    seen: Seen,
     flipped: HashSet<usize>,
 }
 
@@ -1417,7 +1565,9 @@ impl Browser {
             piped: self.piped,
             doc: Rc::clone(&self.view.doc),
             scroll: self.view.scroll,
-            selected: self.view.selected,
+            anchor: self.view.anchor(),
+            selected: self.view.picked(),
+            seen: self.view.seen(),
             flipped: self.view.flipped.clone(),
         }
     }
@@ -1440,11 +1590,21 @@ impl Browser {
         if self.view.doc.source == visited.doc.source {
             self.view.flipped.clone_from(&visited.flipped);
         }
-        self.view.scroll = visited.scroll;
-        self.view.selected = visited.selected;
         self.view.relayout(None);
+        let doc = Rc::clone(&self.view.doc);
+        let moved = |a: &Anchor| a.clone().moved(&visited.doc.source, &doc.source);
+        let top = visited.anchor.as_ref().and_then(moved);
+        let top = top.and_then(|a| self.view.find(&a));
+        self.view.scroll = top.unwrap_or(visited.scroll);
+        self.view.selected = visited.selected.as_ref().and_then(|p| {
+            let block = moved(&p.block)?;
+            self.view.pick(&Picked { block, ..*p })
+        });
         // The place gone back to stays put rather than the current match.
-        self.view.scroll = visited.scroll.min(self.view.max_scroll());
+        self.view.settle(Seen {
+            current: false,
+            ..visited.seen
+        });
         true
     }
 
@@ -3587,18 +3747,198 @@ mod tests {
         assert!(top(&v).ends_with("Inside"), "{:?}", top(&v));
     }
 
+    /// `n` paragraphs of `words` words after their number, `P0` and on.
+    fn long_paragraphs(n: usize, words: usize) -> String {
+        (0..n)
+            .map(|i| format!("P{i}{}\n\n", " word".repeat(words)))
+            .collect()
+    }
+
+    /// Put the first line holding `text` at the top of the view.
+    fn scroll_to(v: &mut View, text: &str) {
+        let lines = &v.layout.lines;
+        let row = lines.iter().position(|l| l.to_string().contains(text));
+        v.scroll = row.expect("text is in the note");
+    }
+
     #[test]
-    fn a_resize_keeps_the_view_as_far_through_the_note() {
-        let md: String = (0..20).map(|n| format!("line {n} goes on\n\n")).collect();
+    fn a_resize_keeps_the_block_at_the_top() {
+        // The paragraphs wrap to other heights and the list does not, so the
+        // list is a different part of the way through the note at each width.
+        let items: String = (0..300).map(|i| format!("- item {i}\n")).collect();
+        let md = long_paragraphs(100, 120) + &items;
         let mut v = new_view(&md);
-        v.resize(10, 5);
-        // Each paragraph is two lines at 10 columns and one at 40, with a
-        // blank line between them.
-        assert_eq!(v.layout.lines.len(), 59);
-        v.scroll = 30;
+        v.resize(40, 20);
+        scroll_to(&mut v, "item 100");
+        for width in [41, 60, 200, 80, 20, 40] {
+            v.resize(width, 20);
+            assert_eq!(top(&v), "• item 100", "at width {width}");
+        }
+        // The blank line above a block stays above it.
+        v.scroll -= 101;
+        assert_eq!(top(&v), "");
+        v.resize(80, 20);
+        assert_eq!(top(&v), "");
+        assert_eq!(v.layout.lines[v.scroll + 1].to_string(), "• item 0");
+    }
+
+    #[test]
+    fn a_resize_keeps_the_place_in_a_tall_block() {
+        let words: String = (100..500).map(|i| format!("w{i} ")).collect();
+        let md = format!("{}{words}\n\n{}", paragraphs(9), paragraphs(30));
+        let mut v = new_view(&md);
         v.resize(40, 5);
-        assert_eq!(v.layout.lines.len(), 39);
-        assert_eq!(v.scroll, 30 * 39 / 59);
+        scroll_to(&mut v, "w300");
+        // Eight words fit on a line at 40 columns, four at 20 and 16 at 80.
+        for (width, off) in [(20, 8), (80, 16), (40, 16), (41, 16)] {
+            v.resize(width, 5);
+            let word: usize = top(&v)[1..4].parse().unwrap();
+            assert!(word.abs_diff(300) <= off, "w{word} at width {width}");
+        }
+    }
+
+    #[test]
+    fn a_resize_keeps_the_place_in_a_wrapped_folding_title() {
+        // The title's lines are in the callout and in no block inside it.
+        let title = "one two three four five six seven eight nine ten";
+        let md = format!(
+            "{}> [!note]+ {title}\n> body\n\n{}",
+            paragraphs(9),
+            paragraphs(9)
+        );
+        let mut v = new_view(&md);
+        v.resize(12, 5);
+        let start = v.layout.folds[0].cell.0;
+        v.scroll = start + 3;
+        v.resize(80, 5);
+        assert_eq!(v.scroll, v.layout.folds[0].cell.0);
+        v.resize(12, 5);
+        assert_eq!(v.scroll, start);
+    }
+
+    #[test]
+    fn a_resize_keeps_the_top_at_the_top_and_the_bottom_at_the_bottom() {
+        let mut v = new_view(&long_paragraphs(20, 30));
+        v.resize(40, 10);
+        for (width, height) in [(20, 10), (90, 10), (90, 4), (40, 12)] {
+            v.resize(width, height);
+            assert_eq!(v.scroll, 0, "at {width}x{height}");
+        }
+        v.act(Action::Bottom);
+        for (width, height) in [(20, 10), (90, 10), (90, 4), (40, 12)] {
+            v.resize(width, height);
+            assert_eq!(v.scroll, v.max_scroll(), "at {width}x{height}");
+        }
+    }
+
+    #[test]
+    fn a_selected_link_in_view_stays_in_view_and_selected_when_resized() {
+        // The link is on the last row in view, and narrower the paragraphs
+        // above it push it out.
+        let md = format!("{}[go](b.md)\n\n{}", long_paragraphs(3, 14), paragraphs(9));
+        let mut v = new_view(&md);
+        v.resize(40, 9);
+        v.scroll = 1;
+        v.selected = Some(Stop::Link(0));
+        assert_eq!(v.cells(Stop::Link(0))[0].0, 9);
+        v.resize(10, 9);
+        assert_eq!(v.selected, Some(Stop::Link(0)));
+        assert_eq!(v.cells(Stop::Link(0))[0].0, v.in_view().end - 1);
+        // One out of view does not move the view.
+        v.scroll = 0;
+        v.resize(12, 9);
+        assert_eq!(v.scroll, 0);
+        // One on every card of a table is kept on a card near the view.
+        let rows: String = (0..60).map(|i| format!("| r{i} | b | c | d |\n")).collect();
+        let md = format!("| [a](a.md) | bbbb | cccc | dddd |\n|-|-|-|-|\n{rows}");
+        let mut v = new_view(&md);
+        v.resize(12, 4);
+        scroll_to(&mut v, "r30");
+        v.selected = Some(Stop::Link(0));
+        assert!(v.cells(Stop::Link(0)).len() >= 60, "drawn as cards");
+        v.resize(13, 4);
+        assert!(v.selected_seen());
+        let at = v
+            .layout
+            .lines
+            .iter()
+            .position(|l| l.to_string().contains("r30"));
+        assert!(v.scroll.abs_diff(at.unwrap()) <= 5, "scroll {}", v.scroll);
+    }
+
+    #[test]
+    fn the_same_link_stays_selected_when_a_heading_above_becomes_an_image() {
+        use crate::images::tests::settle;
+        let md = format!(
+            "# [one two three four](c.md)\n\n{}[a](a.md) [b](b.md)\n",
+            paragraphs(3)
+        );
+        let mut v = new_view(&md);
+        v.resize(40, 20);
+        let links = |v: &View| v.layout.links.len();
+        assert_eq!(links(&v), 3);
+        v.selected = Some(Stop::Link(1));
+        settle(&mut v.images);
+        v.relayout(None);
+        if links(&v) == 3 {
+            // With no fonts to draw it in, the heading stays text.
+            return;
+        }
+        assert_eq!(v.selected, Some(Stop::Link(0)));
+        // Wrapped anew, the heading is text until its new image is ready.
+        v.resize(15, 20);
+        assert_eq!(links(&v), 3);
+        assert_eq!(v.selected, Some(Stop::Link(1)));
+        // A link in a heading that becomes an image cannot stay selected.
+        v.selected = Some(Stop::Link(0));
+        settle(&mut v.images);
+        v.relayout(None);
+        assert_eq!((links(&v), v.selected), (2, None));
+    }
+
+    #[test]
+    fn back_keeps_the_link_that_was_followed_in_view_after_a_resize() {
+        let a = format!("{}[b](b.md)\n\n{}", long_paragraphs(3, 14), paragraphs(9));
+        let (mut b, _dir) = browser("back-link", &[("a.md", &a), ("b.md", "b\n")]);
+        enter(&mut b, KeyCode::Tab);
+        b.view.scroll = b.view.cells(Stop::Link(0))[0].0 - 5;
+        enter(&mut b, KeyCode::Enter);
+        b.view.resize(10, 6);
+        b.back();
+        assert_eq!(b.view.selected, Some(Stop::Link(0)));
+        assert_eq!(b.view.cells(Stop::Link(0))[0].0, b.view.in_view().end - 1);
+    }
+
+    #[test]
+    fn back_finds_the_block_at_the_top_when_the_note_was_edited_above_it() {
+        let a = format!("[b](b.md)\n\n{}", long_paragraphs(20, 30));
+        let (mut b, _dir) = browser("back-edited", &[("a.md", &a), ("b.md", "b\n")]);
+        let path = b.path.clone();
+        scroll_to(&mut b.view, "P9");
+        b.go(Go::Follow(Link::from("b.md")));
+        std::fs::write(&path, format!("new\n\n{a}")).unwrap();
+        b.back();
+        assert!(top(&b.view).starts_with("P9"), "{}", top(&b.view));
+    }
+
+    #[test]
+    fn back_and_forward_return_to_the_block_at_the_top_after_a_resize() {
+        let a = format!("[b](b.md)\n\n{}", long_paragraphs(60, 30));
+        let b = long_paragraphs(80, 50);
+        for width in [90, 15] {
+            let (mut b, dir) = browser("back-resized", &[("a.md", &a), ("b.md", &b)]);
+            scroll_to(&mut b.view, "P30");
+            b.go(Go::Follow(Link::from("b.md")));
+            scroll_to(&mut b.view, "P50");
+            b.view.resize(width, 6);
+            b.back();
+            assert_eq!(b.path, dir.join("a.md"));
+            assert!(top(&b.view).starts_with("P30"), "{}", top(&b.view));
+            b.view.resize(30, 6);
+            b.forward();
+            assert_eq!(b.path, dir.join("b.md"));
+            assert!(top(&b.view).starts_with("P50"), "{}", top(&b.view));
+        }
     }
 
     #[test]

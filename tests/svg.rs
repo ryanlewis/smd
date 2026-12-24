@@ -487,7 +487,11 @@ fn svgs_are_drawn_after_smd_itself_is_replaced() {
         });
         std::fs::write(dir.join("red.svg"), svg(5, 3, RED)).unwrap();
         let smd = dir.join("smd-copy");
-        std::fs::copy(SMD, &smd).unwrap();
+        // Copied by another process: a file cannot be run while it is open for
+        // writing, and one opened here could be held open by a process another
+        // test is starting.
+        let copied = Command::new("cp").arg(SMD).arg(&smd).status().unwrap();
+        assert!(copied.success());
         let mut screen = Screen::new(&smd, &dir, "![red](red.svg)\n", &[]);
         // It waits for the terminal's answers, and draws once it has them.
         screen.wait_for("\x1b[c");

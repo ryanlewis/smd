@@ -854,6 +854,30 @@ mod tests {
     }
 
     #[test]
+    fn emoji_are_drawn_side_by_side_in_their_boxes() {
+        let (Some(fonts), Some(emoji)) = (fonts(), raster::emoji()) else {
+            return;
+        };
+        let (_, content) = heading("# 🏠🏠\n");
+        let plan = plan(fonts, 1, &runs(&content), (10, 20), Theme::Dark).unwrap();
+        let [l, t, r, b] = emoji_box(plan.sans, emoji, '🏠', plan.size, plan.left);
+        let (t, b) = (t + plan.baseline, b + plan.baseline);
+        let canvas = drawn("# 🏠🏠\n", (10, 20), Theme::Dark);
+        let width = canvas.size().0 as usize;
+        let mut inked = [0.0; 2];
+        for (i, _) in canvas.pixels().enumerate().filter(|(_, p)| p[3] > 0) {
+            let (x, y) = ((i % width) as f32, (i / width) as f32);
+            assert!(x > l - 1.0 && x < 2.0 * r - l + 1.0, "{x}");
+            assert!(y > t - 1.0 && y < b + 1.0, "{y}");
+            inked[usize::from(x >= r)] += 1.0;
+        }
+        // Each fills most of its box.
+        for inked in inked {
+            assert!(inked > (r - l) * (b - t) / 2.0, "{inked}");
+        }
+    }
+
+    #[test]
     fn the_theme_changes_the_colours_not_the_size() {
         if fonts().is_none() {
             return;
@@ -1338,6 +1362,27 @@ mod tests {
         let (w, h) = canvas.size();
         assert_eq!(h, narrow.lines.len() as u32 * 2 * u32::from(ch));
         assert!(w <= 30 * u32::from(cw), "{w}");
+        let (level, content) = heading("## wrap me\n");
+        let short = wanted(level, &content, Theme::Dark, 30).unwrap();
+        assert_eq!(short.lines.len(), 1);
+    }
+
+    #[test]
+    fn each_line_is_drawn_under_the_last() {
+        if fonts().is_none() {
+            return;
+        }
+        let canvas = draw(
+            2,
+            &[vec![run("Hg")], vec![run("Hg")]],
+            (10, 20),
+            Theme::Dark,
+        )
+        .unwrap();
+        let pixels: Vec<_> = canvas.pixels().copied().collect();
+        let (first, second) = pixels.split_at(pixels.len() / 2);
+        assert!(first.iter().any(|p| p[3] > 0));
+        assert!(first == second);
     }
 
     #[test]

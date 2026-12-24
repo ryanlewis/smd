@@ -1306,6 +1306,20 @@ mod tests {
     }
 
     #[test]
+    fn spaces_at_the_ends_of_a_cells_lines_are_dropped() {
+        let text = |md: &str| -> Vec<String> {
+            let table = Table::parse(&format!("| a |\n|---|\n| {md} |"));
+            table.rows[1][0].iter().map(|(t, _)| t.clone()).collect()
+        };
+        assert_eq!(
+            text("one <br> **two** <br> three"),
+            ["one", BREAK, "two", BREAK, "three"]
+        );
+        // Whatever style they are in.
+        assert_eq!(text("<u> </u><kbd> a</kbd>"), ["a"]);
+    }
+
+    #[test]
     fn links_next_to_each_other_stay_apart_and_one_link_spans_its_styles() {
         let table = Table::parse("| [a](x)[b](y) | [c **d**](z) |\n|---|---|\n| 1 | 2 |");
         let dests: Vec<&str> = table.links.iter().map(|l| l.dest.as_str()).collect();

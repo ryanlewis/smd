@@ -4062,6 +4062,31 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_keeps_the_place_in_a_long_line_of_a_code_block() {
+        let short: String = (0..30).map(|i| format!("short {i}\n")).collect();
+        let long: String = (100..500).map(|i| format!("w{i}")).collect();
+        let code = format!("```\n{short}{long}\n```\n\n");
+        let mut v = new_view(&(code + &paragraphs(20)));
+        v.resize(40, 5);
+        scroll_to(&mut v, "w300");
+        v.resize(80, 5);
+        let place = v.scroll;
+        scroll_to(&mut v, "w300");
+        assert!(place.abs_diff(v.scroll) <= 1, "{place} for {}", v.scroll);
+    }
+
+    #[test]
+    fn a_resize_goes_to_the_row_nearest_the_place() {
+        let md = format!("aaaa bbbb cccc dddd eeee ffff\n\n{}", paragraphs(20));
+        let mut v = new_view(&md);
+        v.resize(14, 5);
+        scroll_to(&mut v, "dddd eeee ffff");
+        // Half of the way through is between the second and the third row.
+        v.resize(9, 5);
+        assert_eq!(top(&v), "eeee ffff");
+    }
+
+    #[test]
     fn a_resize_keeps_the_place_in_a_table_that_turns_into_a_grid() {
         let rows: String = (0..60)
             .map(|i| format!("| r{i} | bbbb | cccc | dddd |\n"))

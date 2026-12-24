@@ -291,6 +291,9 @@ mod tests {
         let code = format!("@@ -1,{} +1,1 @@\n--- old note\n", usize::MAX);
         let lines = highlight(None, "diff", &code).unwrap();
         assert_eq!(lines[1][0].1.fg, Some(Color::Red));
+        // None of them new, as when a file is deleted.
+        let lines = highlight(None, "diff", "@@ -1 +0,0 @@\n--- old note\n").unwrap();
+        assert_eq!(lines[1][0].1.fg, Some(Color::Red));
     }
 
     #[test]

@@ -306,6 +306,15 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_in_a_script_or_style_is_not_an_open_tag() {
+        for text in ["script", "style", "textarea"] {
+            let html = format!("<a><{text}><b></b><u></{text}><i></i>");
+            let names: Vec<_> = open_tags(&html).into_iter().map(|t| t.name).collect();
+            assert_eq!(names, ["a", text, "i"]);
+        }
+    }
+
+    #[test]
     fn a_comment_stays_inside_a_pre_nested_in_a_pre() {
         let kept = without_comments(pieces("<pre>a<pre>b</pre><!-- c --></pre><!-- d -->"));
         let comments: Vec<&str> = kept

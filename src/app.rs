@@ -1255,7 +1255,9 @@ impl Browser {
         match std::fs::read_to_string(&self.path) {
             Ok(source) => {
                 self.vault.refresh();
-                self.view.replace(parse(&self.vault, &source, &self.path));
+                let doc = parse(&self.vault, &source, &self.path);
+                self.view.images.look_again(&doc.blocks, &self.view.base);
+                self.view.replace(doc);
                 self.view.set_notice(None);
                 self.covered = None;
                 self.check_tasks();
@@ -4472,6 +4474,89 @@ mod tests {
         press_all(&mut b, "r");
         let text: Vec<String> = b.view.layout.lines.iter().map(|l| l.to_string()).collect();
         assert!(text.iter().any(|l| l.contains("new")), "{text:?}");
+    }
+
+    #[test]
+    fn r_loads_only_the_images_whose_files_changed() {
+        use crate::images::tests::{png, settle};
+        let md = "![a](a.png)\n\n![b](b.png)\n\n![c](c.png)\n";
+        let (mut b, dir) = browser("reload-images", &[("a.md", md)]);
+        settle(&mut b.view.images);
+        std::fs::write(dir.join("a.png"), png(8, 16)).unwrap();
+        std::fs::write(dir.join("b.png"), png(8, 16)).unwrap();
+        // The images `r` gives, and what the terminal is sent for them.
+        let mut reload = || {
+            press_all(&mut b, "r");
+            settle(&mut b.view.images);
+            b.view.relayout(None);
+            let placed = b.view.layout.placements();
+            let mut out = Vec::new();
+            b.view.flush_images(&mut out).unwrap();
+            (placed, commands(out))
+        };
+        let (old, _) = reload();
+        assert_eq!(old.len(), 2);
+        assert_eq!(reload(), (old.clone(), Vec::new()));
+
+        // Longer, as it may be written at the same time by the clock.
+        let longer = [png(80, 32), vec![0]].concat();
+        std::fs::write(dir.join("a.png"), longer).unwrap();
+        std::fs::write(dir.join("c.png"), png(8, 16)).unwrap();
+        let (new, sent) = reload();
+        assert_eq!((new[0].cols, new[0].rows), (10, 2));
+        assert_eq!(new[1], old[1]);
+        let (a, c) = (new[0].id, new[2].id);
+        assert_eq!(
+            sent,
+            vec![
+                format!("\x1b_Ga=d,d=I,i={},q=2", old[0].id),
+                format!("\x1b_Ga=t,f=100,i={a},q=2,m=0"),
+                format!("\x1b_Ga=p,U=1,i={a},p=1,c=10,r=2,q=2"),
+                format!("\x1b_Ga=t,f=100,i={c},q=2,m=0"),
+                format!("\x1b_Ga=p,U=1,i={c},p=1,c=1,r=1,q=2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn r_keeps_the_picture_and_the_place_until_the_new_one_is_ready() {
+        use crate::images::tests::{png, settle};
+        let (mut b, dir) = browser("reload-place", &[("a.md", "A\n\n![a](a.png)\n")]);
+        let write = |data: Vec<u8>| std::fs::write(dir.join("a.png"), data).unwrap();
+        settle(&mut b.view.images);
+        write(png(80, 960));
+        press_all(&mut b, "r");
+        settle(&mut b.view.images);
+        b.view.relayout(None);
+        b.view.flush_images(&mut Vec::new()).unwrap();
+        b.view.scroll_by(25);
+        let old = b.view.layout.placements();
+        assert_eq!((old[0].rows, b.view.scroll), (60, 25));
+
+        // The new one is taller. Longer too, as the clock may say the same.
+        write([png(80, 1120), vec![0]].concat());
+        press_all(&mut b, "r");
+        assert_eq!((b.view.layout.placements(), b.view.scroll), (old, 25));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !b.view.receive_images() {
+            assert!(Instant::now() < deadline, "image not ready");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let new = b.view.layout.placements();
+        assert_eq!((new[0].rows, b.view.scroll), (70, 25));
+
+        // One that cannot be read leaves the old one, but one that is gone
+        // does not.
+        write(b"half a picture".to_vec());
+        press_all(&mut b, "r");
+        settle(&mut b.view.images);
+        b.view.relayout(None);
+        assert_eq!(b.view.layout.placements(), new);
+        std::fs::remove_file(dir.join("a.png")).unwrap();
+        press_all(&mut b, "r");
+        settle(&mut b.view.images);
+        b.view.relayout(None);
+        assert!(b.view.layout.placements().is_empty());
     }
 
     #[test]

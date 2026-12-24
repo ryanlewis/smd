@@ -175,7 +175,7 @@ fn fold(c: char, ignore: bool) -> char {
 
 /// Every place `term` is drawn in `layout`, in reading order. Lines of a
 /// block drawn as an image are passed over, but a heading drawn as one
-/// matches on its first line by its text. Where the text wrapped, the lines
+/// matches on its first line, as often as its text does. Where the text wrapped, the lines
 /// are searched as one, with a space where the break dropped one.
 pub fn find(term: &str, layout: &Layout) -> Vec<Match> {
     if term.is_empty() {
@@ -203,13 +203,16 @@ pub fn find(term: &str, layout: &Layout) -> Vec<Match> {
         {
             in_run(&std::mem::take(&mut run), &wanted, &mut out);
             if row == b.rows.start
-                && b.heading.as_ref().is_some_and(|text| {
-                    let text: Vec<char> = text.chars().map(|c| fold(c, ignore)).collect();
-                    text.windows(wanted.len()).any(|w| w == wanted)
-                })
+                && let Some(text) = &b.heading
             {
-                let cells = b.rows.clone().map(|r| (r, 0..0)).collect();
-                out.push(Match { row, cells });
+                // Found as on one line, to have as many matches as the text.
+                let mut found = Vec::new();
+                in_run(&in_line(&Line::raw(text), ignore, row), &wanted, &mut found);
+                let cells: Vec<_> = b.rows.clone().map(|r| (r, 0..0)).collect();
+                out.extend(found.iter().map(|_| Match {
+                    row,
+                    cells: cells.clone(),
+                }));
             }
             continue;
         }
@@ -428,6 +431,23 @@ mod tests {
             found_in_image("Big\\\nTitle\n===\n", "Big", 0, "big title"),
             on(0..2)
         );
+    }
+
+    #[test]
+    fn a_heading_drawn_as_an_image_matches_as_often_as_its_text_does() {
+        for (md, term, times) in [
+            ("# test the test\n", "test", 2),
+            ("# aaaaa\n", "aa", 2),
+            // Spaces are drawn as one, but not in code.
+            ("# Big  Title&nbsp;\n", "big title", 1),
+            ("# Big  Title\n", "big  title", 0),
+            ("# Run `a  b` now\n", "run a  b now", 1),
+        ] {
+            assert_eq!(found(md, term).len(), times, "{md:?} as text");
+            let image = found_in_image(md, "#", 1, term);
+            assert_eq!(image.len(), times, "{md:?}");
+            assert!(image.iter().all(|m| m.rows() == (0..2)), "{md:?}");
+        }
     }
 
     #[test]

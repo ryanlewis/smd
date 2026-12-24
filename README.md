@@ -370,7 +370,7 @@ A key is a character (`j`, `G`, `?`), or a name: `enter`, `tab`, `shift-tab`, `b
 
 - Links in headings drawn as images cannot be selected or clicked. Headings are drawn as larger text, with links that work, only in terminals with the text sizing protocol. Ghostty does not have it yet, so it shows headings as images; set `headings = "text"` for plain text headings with working links.
 - Only the first frame of a GIF is shown.
-- SVGs are drawn by resvg, which covers most of SVG but not all of CSS. Text in an SVG is set in the diagram fonts (see [Fonts](#fonts)), whatever font it names. Each SVG is drawn in a separate process, with up to 15 seconds of processor time and 1.25 GB of memory. One that needs more memory is drawn at half the size, and one that still needs more of either shows its alt text.
+- SVGs are drawn by resvg, which covers most of SVG but not all of CSS. Text in an SVG is set in the diagram fonts (see [Fonts](#fonts)), whatever font it names. Each SVG is drawn in a separate process, with at most 15 seconds of processor time each time it is tried, and 1.25 GB of memory. One that needs more memory is tried again at half the size. One that hits a limit, or takes longer than a minute in all, shows its alt text.
 - Diagrams are drawn by merman, which follows mermaid closely but not exactly: a diagram may be laid out a little differently from mermaid's own, and a few that mermaid rejects are drawn. Set `mermaid = "mmdc"` to use mermaid-cli.
 - Diagram labels in Chinese, Japanese and other scripts outside the diagram font, and emoji in labels, are drawn as boxes.
 

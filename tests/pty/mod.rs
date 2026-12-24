@@ -1,8 +1,10 @@
-//! A pseudo-terminal to run smd on.
+//! A pseudo-terminal to run smd on, and a wait for smd that has a limit.
 
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::process::{Child, ExitStatus};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// A new pseudo-terminal, 80 by 24: its master and its slave. Both are
 /// opened close-on-exec, so an smd another test starts meanwhile cannot
@@ -47,4 +49,22 @@ pub fn pty() -> (OwnedFd, OwnedFd) {
     let sized = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &size) };
     assert_eq!(sized, 0, "{}", std::io::Error::last_os_error());
     (master, slave)
+}
+
+/// Wait until `child` ends. It is killed and the test fails if that takes
+/// longer than `limit`, saying that it was waiting for `what`. On macOS a
+/// process with output its terminal has not read does not end, even when it
+/// is killed, so this never waits without a limit.
+pub fn ended(child: &mut Child, limit: Duration, what: &str) -> ExitStatus {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            panic!("still running after {limit:?}: {what}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

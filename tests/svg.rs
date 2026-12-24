@@ -53,13 +53,35 @@ fn send(child: &mut Child, tag: u8, bytes: &[u8]) {
     to.write_all(bytes).unwrap();
 }
 
-fn receive(child: &mut Child) -> (u8, Vec<u8>) {
+/// Fill `bytes` with what `child` writes, which is `what`.
+fn read(child: &mut Child, bytes: &mut [u8], what: &str) {
     let from = child.stdout.as_mut().unwrap();
+    let mut filled = 0;
+    while filled < bytes.len() {
+        assert!(readable(from.as_raw_fd()), "nothing to read: {what}");
+        let n = from.read(&mut bytes[filled..]).unwrap();
+        assert!(n > 0, "the end came instead: {what}");
+        filled += n;
+    }
+}
+
+/// Wait until there is something to read from `fd`, or its end.
+fn readable(fd: i32) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for the duration of the call.
+    unsafe { libc::poll(&mut pfd, 1, LONG.as_millis() as i32) == 1 }
+}
+
+fn receive(child: &mut Child) -> (u8, Vec<u8>) {
     let mut head = [0; 9];
-    from.read_exact(&mut head).unwrap();
+    read(child, &mut head, "the head of a frame");
     let len = u64::from_le_bytes(head[1..].try_into().unwrap());
     let mut bytes = vec![0; len as usize];
-    from.read_exact(&mut bytes).unwrap();
+    read(child, &mut bytes, "the rest of a frame");
     (head[0], bytes)
 }
 
@@ -70,25 +92,13 @@ const HELLO: &[u8] = b"smd-svg 1\n";
 
 fn hello(child: &mut Child) {
     let mut line = [0; HELLO.len()];
-    let from = child.stdout.as_mut().unwrap();
-    from.read_exact(&mut line).unwrap();
+    read(child, &mut line, "the greeting");
     assert_eq!(line, HELLO);
 }
 
-/// Wait for `child` to end, and give its exit code.
-fn ended(child: &mut Child) -> Option<i32> {
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status.code();
-        }
-        if started.elapsed() > LONG {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("still running");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+/// Wait for `child`, which is `what`, to end, and give its exit code.
+fn ended(child: &mut Child, what: &str) -> Option<i32> {
+    pty::ended(child, LONG, what).code()
 }
 
 /// The size and pixels of an RGBA PNG.
@@ -112,7 +122,7 @@ fn an_svg_is_drawn() {
     let bottom = [teal, teal, clear, clear];
     let picture = [top, top, bottom, bottom].concat();
     assert_eq!(pixels(&png), ((4, 4), picture));
-    assert_eq!(ended(&mut child), Some(0));
+    assert_eq!(ended(&mut child, "the process that draws"), Some(0));
 }
 
 #[test]
@@ -122,7 +132,7 @@ fn one_that_needs_more_memory_ends_with_a_code_of_its_own() {
     let mut child = drawer_with(16 << 20, 1);
     hello(&mut child);
     send(&mut child, b'w', large.as_bytes());
-    assert_eq!(ended(&mut child), Some(3));
+    assert_eq!(ended(&mut child, "the process that draws"), Some(3));
     let mut child = drawer();
     hello(&mut child);
     send(&mut child, b'w', large.as_bytes());
@@ -170,7 +180,7 @@ fn only_a_local_svg_asks_for_files() {
     assert_eq!(tag, b'p');
     let [r, g, b, a] = pixels(&png).1[0];
     assert!(r > 150 && g < 80 && b < 80 && a == 255, "{r} {g} {b} {a}");
-    assert_eq!(ended(&mut child), Some(0));
+    assert_eq!(ended(&mut child, "the process that draws"), Some(0));
 
     let mut child = drawer();
     hello(&mut child);
@@ -184,13 +194,16 @@ fn only_a_local_svg_asks_for_files() {
 fn it_ends_when_its_input_is_rubbish_or_ends() {
     let mut rubbish = drawer();
     send(&mut rubbish, b'w', b"not an SVG");
-    assert_eq!(ended(&mut rubbish), Some(4));
+    assert_eq!(ended(&mut rubbish, "the process sent rubbish"), Some(4));
 
     // smd was killed before it sent anything.
     let mut closed = drawer();
     hello(&mut closed);
     drop(closed.stdin.take());
-    assert_eq!(ended(&mut closed), Some(4));
+    assert_eq!(
+        ended(&mut closed, "the process whose input is closed"),
+        Some(4)
+    );
 
     // And while the SVG waits for a file.
     let mut waiting = drawer();
@@ -199,7 +212,10 @@ fn it_ends_when_its_input_is_rubbish_or_ends() {
     send(&mut waiting, b'l', svg(5, 3, body).as_bytes());
     receive(&mut waiting);
     drop(waiting.stdin.take());
-    assert_eq!(ended(&mut waiting), Some(4));
+    assert_eq!(
+        ended(&mut waiting, "the process that waits for a file"),
+        Some(4)
+    );
 }
 
 #[test]
@@ -214,18 +230,11 @@ fn it_holds_no_file_it_was_not_given() {
     drop(write);
     hello(&mut child);
     // The end of the pipe is seen while the process still waits for input.
-    let mut pfd = libc::pollfd {
-        fd: read.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd for the duration of the call.
-    let ready = unsafe { libc::poll(&mut pfd, 1, LONG.as_millis() as i32) };
-    assert_eq!(ready, 1);
+    assert!(readable(read.as_raw_fd()), "the pipe is still held");
     assert_eq!(read.read(&mut [0]).unwrap(), 0);
     assert!(child.try_wait().unwrap().is_none());
     drop(child.stdin.take());
-    ended(&mut child);
+    ended(&mut child, "the process that draws");
 }
 
 /// smd on a terminal that draws images.
@@ -241,6 +250,22 @@ impl Screen {
     /// Start `smd` with `note` written to `dir`, with the descriptors in
     /// `closed` closed.
     fn new(smd: &Path, dir: &Path, note: &str, closed: &'static [i32]) -> Screen {
+        Screen::with(smd, dir, note, move || {
+            for &fd in closed {
+                // SAFETY: smd takes its own place in this process.
+                unsafe { libc::close(fd) };
+            }
+        })
+    }
+
+    /// Start `smd` with `note` written to `dir`, after `before`, which may
+    /// only make calls that are safe between fork and exec.
+    fn with(
+        smd: &Path,
+        dir: &Path,
+        note: &str,
+        before: impl Fn() + Send + Sync + 'static,
+    ) -> Screen {
         std::fs::write(dir.join("note.md"), note).unwrap();
         let (master, slave) = pty();
         // By a relative path, as smd starts itself again from another folder.
@@ -258,9 +283,7 @@ impl Screen {
             command.pre_exec(move || {
                 libc::setsid();
                 libc::ioctl(libc::STDOUT_FILENO, libc::TIOCSCTTY as _, 0);
-                for &fd in closed {
-                    libc::close(fd);
-                }
+                before();
                 Ok(())
             });
         }
@@ -329,7 +352,11 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.smd.kill();
-        let _ = self.smd.wait();
+        // Waited for, but not for ever.
+        let started = Instant::now();
+        while matches!(self.smd.try_wait(), Ok(None)) && started.elapsed() < LONG {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -384,7 +411,7 @@ fn a_note_shows_the_svgs_that_draw_and_the_alt_text_of_the_rest() {
         assert!(!screen.shows(word), "{word} in {}", screen.text());
     }
     screen.write("q");
-    assert_eq!(ended(&mut screen.smd), Some(0));
+    assert_eq!(ended(&mut screen.smd, "smd, after q"), Some(0));
 }
 
 #[test]
@@ -398,7 +425,53 @@ fn svgs_are_drawn_when_smd_starts_with_a_closed_descriptor() {
         screen.answer();
         screen.wait_for(DRAWN);
         screen.write("q");
-        assert_eq!(ended(&mut screen.smd), Some(0), "{name}");
+        assert_eq!(ended(&mut screen.smd, name), Some(0));
+    }
+}
+
+/// What starts smd can ignore the signal that says a process has ended.
+#[test]
+fn a_large_svg_gets_its_second_try_when_sigchld_is_ignored() {
+    let dir = folder("svg-sigchld");
+    // Four files of 64 MB, which a first try has no room for.
+    let mut body = String::new();
+    for name in ["a.jpg", "b.jpg", "c.jpg", "d.jpg"] {
+        let path = dir.join(name);
+        std::fs::write(&path, include_bytes!("fixtures/red-5x3.jpg")).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(64 << 20).unwrap();
+        body += &format!("<image xlink:href='{name}' width='5' height='3'/>");
+    }
+    std::fs::write(dir.join("large.svg"), svg(5, 3, &body)).unwrap();
+    let note = "![large](large.svg)\n";
+    let mut screen = Screen::with(Path::new(SMD), &dir, note, || {
+        // SAFETY: signal only sets what the signal does.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    });
+    screen.answer();
+    screen.wait_for(DRAWN);
+    screen.write("q");
+    assert_eq!(ended(&mut screen.smd, "smd, after q"), Some(0));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Its limits, as Linux tells them.
+#[cfg(target_os = "linux")]
+#[test]
+fn it_runs_with_limits() {
+    let mut child = drawer();
+    hello(&mut child);
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", child.id())).unwrap();
+    let limit = |name: &str| {
+        let line = limits.lines().find_map(|line| line.strip_prefix(name));
+        let mut values = line.unwrap().split_whitespace();
+        (values.next().unwrap(), values.next().unwrap())
+    };
+    assert_eq!(limit("Max cpu time"), ("15", "15"));
+    let memory = ((256 << 20) + (1 << 30)).to_string();
+    assert_eq!(limit("Max address space"), (&*memory, &*memory));
+    for none in ["Max core file size", "Max file size", "Max open files"] {
+        assert_eq!(limit(none), ("0", "0"), "{none}");
     }
 }
 
@@ -427,7 +500,7 @@ fn svgs_are_drawn_after_smd_itself_is_replaced() {
         screen.answer();
         screen.wait_for(DRAWN);
         screen.write("q");
-        assert_eq!(ended(&mut screen.smd), Some(0));
+        assert_eq!(ended(&mut screen.smd, "smd, after q"), Some(0));
     }
 }
 
@@ -468,7 +541,7 @@ fn quitting_does_not_wait_for_svgs() {
     screen.wait_for("\x1b[?25l");
     screen.write("q");
     let quit = Instant::now();
-    assert_eq!(ended(&mut screen.smd), Some(0));
+    assert_eq!(ended(&mut screen.smd, "smd, after q"), Some(0));
     assert!(
         quit.elapsed() < Duration::from_secs(1),
         "{:?}",
@@ -481,6 +554,6 @@ fn quitting_does_not_wait_for_svgs() {
 fn the_processes_end_when_smd_is_killed() {
     let (mut screen, children) = drawing("svg-killed");
     screen.smd.kill().unwrap();
-    screen.smd.wait().unwrap();
+    ended(&mut screen.smd, "smd, killed while SVGs are drawn");
     all_end(&children);
 }

@@ -14,6 +14,7 @@
 //! does, however that ends, as its input then ends.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
@@ -22,7 +23,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,11 +43,11 @@ const HELLO: &[u8] = b"smd-svg 1\n";
 /// would not help. One that cannot be read has another.
 pub const GIVEN_UP: &str = "SVG: given up on";
 
-/// How long an SVG may take. This is for a process that waits, as on a busy
+/// How long an SVG may take, all its tries together. This is for a process that waits, as on a busy
 /// machine one that works can take far longer than [`CPU`].
 const TIME: Duration = Duration::from_secs(60);
 
-/// The processor time it may take, in seconds.
+/// The processor time each try may take, in seconds.
 const CPU: u64 = 15;
 
 /// When the process ends by itself, in seconds, if smd has not ended it.
@@ -165,9 +166,14 @@ fn draw_with(
     time: Duration,
 ) -> Result<Png, Failure> {
     let svg: Arc<[u8]> = svg.into();
+    let left = Cell::new(time);
     let run = |memory, shrink| {
         let command = command(memory, shrink)?;
-        run(command, memory, svg.clone(), dir.clone(), time)
+        let started = Instant::now();
+        let drawn = run(command, memory, svg.clone(), dir.clone(), left.get());
+        // The waits for a place do not count.
+        left.set(left.get().saturating_sub(started.elapsed()));
+        drawn
     };
     let place = |slots: &'static Slots| {
         let slot = slots.take_while(images::still_wanted);
@@ -223,8 +229,10 @@ fn run(
         .and_then(|_| {
             let deadline = Instant::now() + time;
             while images::still_wanted() && Instant::now() < deadline {
-                if let Ok(answer) = rx.recv_timeout(Duration::from_millis(50)) {
-                    return answer;
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(answer) => return answer,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
             Err(ErrorKind::TimedOut.into())
@@ -620,7 +628,7 @@ pub mod tests {
 
     /// [`tries`] that may take `time` each.
     fn tries_for(time: Duration, scripts: [&str; 3]) -> (Result<Png, Failure>, usize) {
-        let ran = std::cell::Cell::new(0);
+        let ran = Cell::new(0);
         let command = |memory, shrink| {
             let script = scripts[ran.replace(ran.get() + 1)];
             let expected = [(MEMORY, 1), (MORE_MEMORY, 1), (MORE_MEMORY, 2)][ran.get() - 1];
@@ -658,6 +666,10 @@ pub mod tests {
         }
         let slow = tries_for(Duration::from_millis(100), ["sleep 9", picture, picture]);
         assert_eq!(slow, (Err(Failure::GivenUp), 1));
+        // The time is for all of them together.
+        let slow = "sleep 0.6; exit 3";
+        let slow = tries_for(Duration::from_secs(1), [slow, slow, picture]);
+        assert_eq!(slow, (Err(Failure::GivenUp), 2));
     }
 
     #[test]
@@ -839,7 +851,13 @@ pub mod tests {
         fn deep(n: u64) -> u64 {
             std::hint::black_box([n; 64])[0] + if n == 0 { 0 } else { deep(n + 1) }
         }
+        // Should a limit not work, this ends the process all the same.
+        // SAFETY: alarm takes a number and has no memory effects.
+        unsafe { libc::alarm(20) };
         end_quietly();
+        let path = std::env::temp_dir().join(format!("smd-limited-{}", std::process::id()));
+        let mut file = File::create(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
         if case == "descriptors" {
             // SAFETY: open is given a valid path, and fcntl only looks.
             let open = unsafe {
@@ -882,6 +900,7 @@ pub mod tests {
                     end(7);
                 }
             }
+            "write" => drop(file.write_all(b"any")),
             _ => unreachable!("{case}"),
         }
         end(8);
@@ -908,6 +927,7 @@ pub mod tests {
         assert_eq!(run("descriptors").code(), Some(7));
         assert_eq!(run("stack").code(), Some(CRASHED));
         assert_eq!(run("panic").code(), Some(CRASHED));
+        assert_eq!(run("write").signal(), Some(libc::SIGXFSZ));
         let signal = run("processor").signal();
         assert!(
             matches!(signal, Some(libc::SIGXCPU | libc::SIGKILL)),

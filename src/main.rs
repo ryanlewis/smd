@@ -318,6 +318,10 @@ fn set_panic_hook(uploaded: images::Uploaded, mouse: bool) {
 }
 
 fn main() -> ExitCode {
+    // What starts smd can have it ignored, and then no process smd starts
+    // could be waited for.
+    // SAFETY: signal only sets what the signal does, before any thread runs.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     if svg::asked() {
         svg::serve();
     }

@@ -91,18 +91,8 @@ fn ends_when_the_terminal_goes(name: &str, nohup: bool, piped: bool) {
     wait_until_smd_waits_for_keys(&master);
     assert!(child.try_wait().unwrap().is_none(), "smd ended too soon");
     drop(master);
-    let closed = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if closed.elapsed() > ENDS_WITHIN {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("smd was still running {ENDS_WITHIN:?} after its terminal went");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let what = "smd, once its terminal went";
+    let status = pty::ended(&mut child, ENDS_WITHIN, what);
     let errors = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(name)
         .join("errors.txt");

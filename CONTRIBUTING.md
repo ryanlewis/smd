@@ -17,7 +17,7 @@ cargo test --locked --all-targets
 
 ## Fuzz tests
 
-The tests named `fuzz_*` run the parsers and what they draw on made-up inputs. `cargo test` tries a few fixed ones. To try new ones for five minutes a test, run `SMD_FUZZ_SECS=300 cargo test --release fuzz_ -- --test-threads 2`. A failure prints the smallest input it found, for a test of its own, and a seed that runs it again: `SMD_FUZZ_SEED=<seed> cargo test fuzz_<name>`.
+The tests named `fuzz_*` run the parsers and what they draw on made-up inputs. `cargo test` tries a few fixed ones. To try new ones for five minutes a test, one test at a time, run `SMD_FUZZ_SECS=300 cargo test --release fuzz_ -- --test-threads 1`. A failure prints the smallest input it found, for a test of its own, and a seed that runs it again: `SMD_FUZZ_SEED=<seed> cargo test fuzz_<name>`.
 
 ## Screenshot tests
 

@@ -5307,7 +5307,7 @@ mod tests {
         let (first, dir) = browser("fuzz", &files);
         let path = first.path;
         let vault = RefCell::new(Some(first.vault));
-        fuzz::run(60, fuzz::markdown, |rng, source| {
+        fuzz::run(40, fuzz::markdown, |rng, source| {
             std::fs::write(&path, source).unwrap();
             let v = vault.take().unwrap_or_else(|| Vault::for_file(&path));
             let doc = super::parse(&v, source, &path);

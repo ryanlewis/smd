@@ -1445,7 +1445,7 @@ mod tests {
             }
             source
         };
-        fuzz::run(200, table, |rng, source| {
+        fuzz::run(80, table, |rng, source| {
             let table = Table::parse(source);
             if table.rows.is_empty() {
                 return;

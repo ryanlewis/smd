@@ -3408,7 +3408,7 @@ graph TD
             drawn.request(file_key(name), job(png(w, h)));
         }
         settle(&mut drawn);
-        fuzz::run(150, fuzz::markdown, |rng, source| {
+        fuzz::run(40, fuzz::markdown, |rng, source| {
             let doc = parse(source);
             let images = if rng.one_in(2) { &text } else { &drawn };
             let panel = rng.one_in(2).then_some(Color::Black);

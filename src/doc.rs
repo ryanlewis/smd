@@ -4445,6 +4445,11 @@ paragraph @99..134
     "Q&A <b>"
 "#,
         );
+        // Numbers from Windows-1252, which HTML reads as its characters.
+        assert_outline(
+            "<p>it&#146;s &#x97; &#128;5</p>\n",
+            "paragraph @0..32\n  \"it’s — €5\"\n",
+        );
         // What starts no entity stays, and so does HTML shown as its source.
         assert_outline(
             "<p>a & b &nope; &copy=1 &; AT&T;</p>\n\n<div>&amp;</div>\n",

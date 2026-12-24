@@ -76,9 +76,13 @@ fn value(s: &str) -> (&str, &str) {
     s.split_at(end)
 }
 
+/// The characters HTML reads `&#128;` to `&#159;` as: those Windows-1252 has
+/// there, or the number's own where it has none.
+const WINDOWS_1252: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+
 /// `text` with its entities, such as `&amp;` and `&#38;`, as the characters
-/// they stand for, as markdown reads them: each ends in `;`, and an `&` that
-/// starts none is kept.
+/// they stand for. Each ends in `;`, as in markdown, and an `&` that starts
+/// none is kept.
 pub fn decode(text: &str) -> Cow<'_, str> {
     let mut parts = text.split('&');
     let mut out = parts.next().unwrap_or("").to_string();
@@ -93,7 +97,13 @@ pub fn decode(text: &str) -> Cow<'_, str> {
         // a paragraph of its own.
         for event in Parser::new(&format!("&{name}")) {
             if let Event::Text(t) = event {
-                out.push_str(&t);
+                out.extend(t.chars().map(|c| match c {
+                    '\u{80}'..='\u{9f}' => {
+                        let nth = c as usize - 0x80;
+                        WINDOWS_1252.chars().nth(nth).unwrap_or(c)
+                    }
+                    _ => c,
+                }));
             }
         }
         out.push_str(rest);

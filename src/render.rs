@@ -376,6 +376,7 @@ fn contents(
             summary,
             open,
             blocks: inner,
+            ..
         } => {
             let at = block.span.start;
             let style = Style::default();
@@ -1780,6 +1781,17 @@ mod tests {
             assert_eq!(sized_texts(&layout), sized_texts(&clean), "{esc:?}");
             assert_eq!(layout.links, clean.links, "{esc:?}");
         }
+        // An entity in the alt text of an image in HTML.
+        let image = |esc, bel| {
+            let alt = format!("{esc}]52;c;QUFB{bel}");
+            sized(&format!("# a<img src=\"i.png\" alt=\"{alt}\">\n"), 2, 80)
+        };
+        for (esc, bel) in [("&#27;", "&#7;"), ("&#x9d;", "&#x9d;")] {
+            for rows in [1, 2] {
+                let clean = sent(&image("", ""), rows);
+                assert_eq!(sent(&image(esc, bel), rows), clean, "{esc:?} {rows}");
+            }
+        }
         // One joined to the character before it is dropped from the middle
         // of a cell.
         let layout = sized("# a\u{200D}\x1b]52;c;QUFB\n", 2, 80);
@@ -2690,6 +2702,21 @@ mod tests {
             .map(|p| (p.cols, p.rows))
             .collect();
         assert_eq!(sizes, [(40, 8)]);
+    }
+
+    #[test]
+    fn an_image_among_html_paragraphs_shows_as_markdown_without_graphics() {
+        for md in [
+            "> <p>one</p>\n> <p><img src=\"a.png\"></p>\n> <p>two</p>\n",
+            "<p>one</p>\r\n<p><img src=\"a.png\"></p>\r\n<p>two</p>\r\n",
+            "  <p>one</p>\n<p><img src=\"a.png\"></p>\n<p>two</p>\n",
+        ] {
+            let doc = doc::parse(md);
+            let layout = render(&doc, 40, &Images::text());
+            let shown: Vec<String> = layout.lines.iter().map(Line::to_string).collect();
+            let image = |l: &String| l.trim_start_matches("│ ") == "![](a.png)";
+            assert!(shown.iter().any(image), "{md:?}: {shown:?}");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! block (a figure, or a heading) for an image and still reach its source.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -23,6 +24,10 @@ pub struct Document {
     /// the source each is at: footnote `n`, `fn:n`, and its first
     /// reference, `fnref:n`.
     pub anchors: Vec<(String, usize)>,
+    /// The `id` of each HTML tag and the `name` of each `<a>`, with the byte
+    /// in the source the tag is at, in order. Those in footnotes are left
+    /// out.
+    pub names: Vec<(String, usize)>,
 }
 
 impl Document {
@@ -33,6 +38,50 @@ impl Document {
             .find(|(n, _)| n == name)
             .map(|&(_, at)| at)
     }
+
+    /// The start of the block to show for an HTML tag at `at` in the source:
+    /// the one the tag is in or on the last line of, or else the next one.
+    pub fn block_start(&self, at: usize) -> Option<usize> {
+        self.start_among(&self.blocks.iter().collect::<Vec<_>>(), at)
+    }
+
+    /// The outermost block that starts at `start` in the source.
+    pub fn starting(&self, start: usize) -> Option<&Block> {
+        let mut left: Vec<&Block> = self.blocks.iter().rev().collect();
+        while let Some(block) = left.pop() {
+            if block.span.start == start {
+                return Some(block);
+            }
+            left.extend(block.inner().into_iter().rev());
+        }
+        None
+    }
+
+    fn start_among(&self, blocks: &[&Block], at: usize) -> Option<usize> {
+        // Blocks from one HTML block may share a span, or be in another's.
+        let holders = blocks.iter().filter(|b| b.holds(at));
+        if let Some(block) = holders.min_by_key(|b| Reverse(b.span.start)) {
+            let inner = block.inner();
+            // Before the first block in it, the tag may be in its title.
+            if inner.first().is_none_or(|b| b.span.start > at) {
+                return Some(block.span.start);
+            }
+            if let Some(start) = self.start_among(&inner, at) {
+                return Some(start.max(block.span.start));
+            }
+        }
+        // The text of a tight list item leaves out a tag at either end of it.
+        let before = &self.source.as_bytes()[..at];
+        let line = before
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        let found = |b: &&&Block| {
+            let same_line = line < b.span.end && b.span.end <= at;
+            b.span.start >= at || (same_line && b.inner().is_empty())
+        };
+        blocks.iter().find(found).map(|b| b.span.start)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +89,26 @@ pub struct Block {
     pub kind: BlockKind,
     /// Byte range of the block in `Document::source`.
     pub span: Range<usize>,
+}
+
+impl Block {
+    /// Whether the byte `at` of the source is in this block.
+    pub fn holds(&self, at: usize) -> bool {
+        let closed = matches!(self.kind, BlockKind::Details { end, .. } if end <= at);
+        self.span.contains(&at) && !closed
+    }
+
+    /// The blocks inside this one, in order. An embedded note's are not.
+    pub fn inner(&self) -> Vec<&Block> {
+        match &self.kind {
+            BlockKind::Quote(blocks)
+            | BlockKind::Callout { blocks, .. }
+            | BlockKind::Details { blocks, .. } => blocks.iter().collect(),
+            BlockKind::List { items, .. } => items.iter().flat_map(|i| &i.blocks).collect(),
+            BlockKind::Definition { definitions, .. } => definitions.iter().flatten().collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +159,9 @@ pub enum BlockKind {
     Details {
         summary: Vec<Inline>,
         open: bool,
+        /// Where its `</details>` ends in the source. The span can go on past
+        /// it, to the end of the HTML.
+        end: usize,
         blocks: Vec<Block>,
     },
     /// A block the graphics layer will draw as an image. Until it does, the
@@ -913,6 +985,8 @@ struct Builder<'a> {
     /// Each footnote's definition by folded label: its blocks and where it
     /// is. A label defined twice keeps the first.
     definitions: HashMap<String, (Vec<Block>, Range<usize>)>,
+    /// The names of HTML tags read so far, for [`Document::names`].
+    names: Vec<(String, usize)>,
 }
 
 /// A style or link opened and not yet closed.
@@ -1121,6 +1195,7 @@ impl<'a> Builder<'a> {
             numbered: Vec::new(),
             numbers: HashMap::new(),
             definitions: HashMap::new(),
+            names: Vec::new(),
         }
     }
 
@@ -1136,6 +1211,21 @@ impl<'a> Builder<'a> {
             source: self.source.to_string(),
             blocks,
             anchors,
+            names: self.names,
+        }
+    }
+
+    /// Note the names of the tags in `html`, each of which is `at` a place in
+    /// the source.
+    fn note_names(&mut self, html: &str, at: impl Fn(&html::Tag) -> usize) {
+        let note = |f: &Frame| matches!(f.kind, FrameKind::Footnote(_));
+        if self.stack.iter().any(note) {
+            return;
+        }
+        for tag in html::open_tags(html) {
+            let name = tag.attr("name").filter(|_| tag.name == "a");
+            let names = tag.attr("id").into_iter().chain(name);
+            (self.names).extend(names.map(|n| (n.to_string(), at(&tag))));
         }
     }
 
@@ -1259,6 +1349,12 @@ impl<'a> Builder<'a> {
     }
 
     fn event(&mut self, event: Event, range: Range<usize>) {
+        // Those in a table too, whose contents are skipped.
+        if let Event::InlineHtml(html) = &event
+            && !in_comment(&self.comments, &range)
+        {
+            self.note_names(html, |_| range.start);
+        }
         if self.skipped(&event, &range) {
             return;
         }
@@ -1633,6 +1729,7 @@ impl<'a> Builder<'a> {
                 let kind = BlockKind::Details {
                     summary,
                     open,
+                    end: span.end,
                     blocks: frame.blocks,
                 };
                 self.push_nested(kind, span.start..span.end.max(end));
@@ -1755,13 +1852,13 @@ impl<'a> Builder<'a> {
             let Some(src) = tag.attr("src").filter(|s| !s.is_empty()) else {
                 return false;
             };
-            self.start_image(false, src, range.clone());
+            self.start_image(false, &src, range.clone());
             if self.hidden > 0 {
                 // Left out for the theme: there are no events to skip.
                 self.hidden = 0;
                 self.gap = true;
             } else {
-                self.text(tag.attr("alt").unwrap_or(""), self.style(), range);
+                self.text(&tag.attr("alt").unwrap_or_default(), self.style(), range);
                 self.end_image();
             }
             return true;
@@ -1784,6 +1881,8 @@ impl<'a> Builder<'a> {
     /// block that folds, holding the blocks up to its `</details>`, with its
     /// `<summary>` as the title. Any other block is kept as its source.
     fn html_block(&mut self, html: &str, span: Range<usize>) {
+        let source = self.source;
+        self.note_names(html, |tag| tag_offset(source, tag, 0, html, &span));
         let pieces = html::without_comments(html::pieces(html));
         let fold_tag = |p: &Piece| matches!(p, Piece::Tag(t) if matches!(t.name.as_str(), "details" | "summary"));
         let details = pieces.iter().any(fold_tag);
@@ -1910,7 +2009,8 @@ impl<'a> Builder<'a> {
     }
 
     /// Text in HTML read as markdown: runs of white space are one space, and
-    /// none at the start of a line.
+    /// none at the start of a line. Entities are decoded after that, so an
+    /// `&nbsp;` stays.
     fn html_text(&mut self, text: &str, span: Range<usize>) {
         let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut out = String::new();
@@ -1919,7 +2019,7 @@ impl<'a> Builder<'a> {
             out.push(' ');
         }
         if !words.is_empty() {
-            out.push_str(&words);
+            out.push_str(&html::decode(&words));
             if text.ends_with(char::is_whitespace) {
                 out.push(' ');
             }
@@ -1936,7 +2036,8 @@ impl<'a> Builder<'a> {
         };
         let top = self.top();
         if let Some(Inline::Text { text, .. }) = top.inlines.last_mut() {
-            text.truncate(text.trim_end().len());
+            // Not a no-break space, which HTML keeps.
+            text.truncate(text.trim_ascii_end().len());
             if text.is_empty() {
                 top.inlines.pop();
             }
@@ -4482,6 +4583,69 @@ image "logo.png" alt="" wiki=false @39..86
 paragraph @99..134
   "see [image: B] here"
 "#,
+        );
+    }
+
+    #[test]
+    fn entities_in_html_text_are_characters() {
+        assert_outline(
+            "<p align=\"center\">Tom &amp; Jerry &nbsp;|&nbsp;\n<b>R&#38;D</b> &#x2192; &amp;lt;</p>\n",
+            r#"paragraph @0..85
+  "Tom & Jerry \u{a0}|\u{a0} "
+  "R&D" strong
+  " → &lt;"
+"#,
+        );
+        assert_outline(
+            "<details><summary>Q&amp;A &lt;b&gt;</summary></details>\n",
+            r#"details open=false @0..55
+  summary
+    "Q&A <b>"
+"#,
+        );
+        // Numbers from Windows-1252, which HTML reads as its characters.
+        assert_outline(
+            "<p>it&#146;s &#x97; &#128;5</p>\n",
+            "paragraph @0..32\n  \"it’s — €5\"\n",
+        );
+        // What starts no entity stays, and so does HTML shown as its source.
+        assert_outline(
+            "<p>a & b &nope; &copy=1 &; AT&T;</p>\n\n<div>&amp;</div>\n",
+            r#"paragraph @0..37
+  "a & b &nope; &copy=1 &; AT&T;"
+html "<div>&amp;</div>\n" @38..55
+"#,
+        );
+    }
+
+    #[test]
+    fn a_no_break_space_entity_in_html_does_not_collapse() {
+        // Nor is it dropped from the end, as other space there is.
+        assert_outline(
+            "<p>a&nbsp;&nbsp; b&nbsp; </p>\n\n<p>&nbsp;</p>\n",
+            r#"paragraph @0..30
+  "a\u{a0}\u{a0} b\u{a0}"
+paragraph @31..45
+  "\u{a0}"
+"#,
+        );
+    }
+
+    #[test]
+    fn entities_in_html_attributes_are_characters() {
+        let md = "<a href=\"https://x.y/?a=1&amp;b=2&copy=1\">D</a>\n";
+        let link = "\"D\" link=\"https://x.y/?a=1&b=2&copy=1\" wiki=false\n";
+        assert_outline(
+            &format!("<p>{md}</p>\n"),
+            &format!("paragraph @0..56\n  {link}"),
+        );
+        assert_outline(
+            &format!("in {md}"),
+            &format!("paragraph @0..51\n  \"in \"\n  {link}"),
+        );
+        assert_outline(
+            "<img src=\"a&amp;b.png\" alt=\"R&amp;D &quot;x&quot;\">\n",
+            "image \"a&b.png\" alt=\"R&D \\\"x\\\"\" wiki=false @0..52\n",
         );
     }
 

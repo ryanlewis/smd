@@ -82,7 +82,7 @@ impl Embedder<'_> {
         doc.blocks
             .retain(|b| !matches!(b.kind, BlockKind::Frontmatter(_)));
         if let Some(heading) = heading {
-            let at = vault::find_heading(&doc.source, &doc.blocks, &heading, false)?;
+            let at = vault::find_heading(&doc, &heading, false)?;
             doc.blocks = section(std::mem::take(&mut doc.blocks), at)?;
         }
         self.seen.push(file);
@@ -359,6 +359,24 @@ mod tests {
         assert_eq!(last(2), "one");
         // The text itself comes before a number for a repeat.
         assert_eq!(last(3), "three");
+    }
+
+    #[test]
+    fn a_named_html_tag_beside_an_embed_leaves_it_embedded() {
+        for (i, item) in ["<a name=\"x\"></a>![[b]]", "![[b]]<a id=\"x\"></a>"]
+            .iter()
+            .enumerate()
+        {
+            let v = TempVault::new(
+                &format!("embed-named-{i}"),
+                &[("a.md", &format!("- one\n- {item}\n")), ("b.md", "Body")],
+            );
+            let doc = v.open("a.md");
+            let inner = doc.blocks[0].inner();
+            assert!(matches!(inner[1].kind, BlockKind::Embed { .. }), "{item}");
+            let at = vault::find_heading(&doc, "x", true).unwrap();
+            assert_eq!(doc.block_start(at), Some(inner[1].span.start), "{item}");
+        }
     }
 
     #[test]

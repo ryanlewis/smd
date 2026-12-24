@@ -888,6 +888,15 @@ mod tests {
     }
 
     #[test]
+    fn cells_keep_their_dollar_signs() {
+        let table = Table::parse("| $5-$10 | $100/$200 | $HOME/$USER | $$y$$ | $5 |\n|-|-|-|-|-|");
+        assert_eq!(
+            plain(&table, 80)[1],
+            "│ $5-$10 │ $100/$200 │ $HOME/$USER │ $$y$$ │ $5 │"
+        );
+    }
+
+    #[test]
     fn cells_keep_strikethrough_math_and_wiki_links() {
         let table = Table::parse("| ~~a ~b~ c~~ d | $x$ and [[n]] |\n|---|---|");
         let plain = InlineStyle::default();

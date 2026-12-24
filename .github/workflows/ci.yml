@@ -19,6 +19,9 @@ env:
   # renovate: datasource=github-releases depName=rust-lang/rust
   RUST_TOOLCHAIN: 1.100.1
   CARGO_TERM_COLOR: always
+  # Nothing here reads debug info, and it is more than half of the build. A failed
+  # test still names its file and line.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   check:

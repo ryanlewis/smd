@@ -3678,6 +3678,7 @@ mod tests {
         }
         // One in a table goes to the table.
         assert!(at_name("| a |\n|---|\n| <a name=\"x\"></a>b |", "x").starts_with('┌'));
+        assert!(at_name("| a |\n|---|\n| <a name=\"x\\|y\"></a>b |", "x|y").starts_with('┌'));
         let mut v = new_view(
             "`<a name=\"x\">` <!-- <a name=\"x\"> --> %%<a name=\"x\">%% <b name=\"x\">\n",
         );

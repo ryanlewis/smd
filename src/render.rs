@@ -9,8 +9,8 @@ use syntect::parsing::SyntaxSet;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::doc::{
-    self, Block, BlockKind, Callout, CalloutKind, Document, FigureKind, Frontmatter, Inline,
-    InlineStyle, Link, ListItem,
+    self, Block, BlockKind, Callout, CalloutKind, Document, Frontmatter, Inline, InlineStyle, Link,
+    ListItem,
 };
 use crate::heading;
 use crate::highlight::{self, Segments};
@@ -322,14 +322,8 @@ fn contents(
                 None => code_indented(code, colours, width, first, rest, layout),
             }
         }
-        BlockKind::Figure {
-            kind: FigureKind::Table,
-            source,
-        } => {
-            let table = Table::parse(source);
-            if table.is_empty() {
-                return preformatted(source, Style::default(), width, first, rest, layout);
-            }
+        BlockKind::Table { aligns, rows } => {
+            let table = Table::new(aligns, rows);
             let links = self::table(&table, width, first, rest, &mut layout.lines);
             layout.links.extend(links);
         }
@@ -2480,17 +2474,6 @@ mod tests {
     }
 
     #[test]
-    fn a_table_block_with_no_table_in_it_shows_its_source() {
-        let mut doc = parse("| a |\n|---|\n");
-        let BlockKind::Figure { source, .. } = &mut doc.blocks[0].kind else {
-            panic!("not a table");
-        };
-        *source = "- a | b\n--|--".into();
-        let layout = render(&doc, 40, &no_images());
-        assert_eq!(texts(&layout), ["- a | b", "--|--"]);
-    }
-
-    #[test]
     fn a_table_that_fits_is_drawn_as_text() {
         assert_eq!(
             plain("> | a | b |\n> |---|---|\n> | 1 | 2 |\n", 40),
@@ -3226,6 +3209,40 @@ graph TD
         let md = "| <a href=\"u?q=a\\|b\">l</a> <img src=\"i.png\" alt=\"a \\| b\"> <x y=\"\\|\"> |\n|---|\n";
         assert_eq!(plain(md, 60)[1], "│ l [image: a | b] <x y=\"|\"> │");
         assert_eq!(spots(md, 60), [("u?q=a|b".to_string(), vec![(1, 2..3)])]);
+    }
+
+    #[test]
+    fn references_in_a_table_cell_read_as_in_a_paragraph() {
+        for (text, shown) in [
+            ("[docs][1]", "docs"),
+            ("[Guide][]", "Guide"),
+            ("[guide]", "guide"),
+            ("![pic][1]", "[image: pic]"),
+            ("x[^note]", "x[1]"),
+            ("[none][] and [^none]", "[none][] and [^none]"),
+        ] {
+            let md = format!(
+                "{text}\n\n| h |\n|---|\n| {text} |\n\n\
+                 [1]: https://x.y\n[guide]: https://g.h\n\n[^note]: In table.\n"
+            );
+            let layout = render(&parse(&md), 60, &no_images());
+            let lines = styled(&layout.lines);
+            assert_eq!(texts(&layout)[0], shown);
+            assert!(lines[5].contains(&lines[0]), "{}\n{}", lines[0], lines[5]);
+            let dests = |row| -> Vec<&str> {
+                let on = layout.links.iter().filter(|l| l.cells[0].0 == row);
+                on.map(|l| l.link.dest.as_str()).collect()
+            };
+            assert_eq!(dests(0), dests(5), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_footnote_referenced_only_in_a_table_cell_is_numbered_and_listed() {
+        let md = "a[^b]\n\n| h |\n|---|\n| x[^note] |\n\n[^note]: In table.\n[^b]: First.\n";
+        let lines = plain(md, 40);
+        assert_eq!(lines[5], "│ x[2] │");
+        assert_eq!(lines[lines.len() - 2..], ["1. First. ↩", "2. In table. ↩"]);
     }
 
     #[test]

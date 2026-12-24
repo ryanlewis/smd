@@ -1254,6 +1254,7 @@ impl Browser {
         }
         match std::fs::read_to_string(&self.path) {
             Ok(source) => {
+                self.vault.refresh();
                 self.view.replace(parse(&self.vault, &source, &self.path));
                 self.view.set_notice(None);
                 self.covered = None;
@@ -1336,7 +1337,13 @@ impl Browser {
     }
 
     fn follow(&mut self, link: &Link) {
-        match self.vault.follow(link, &self.path) {
+        let mut target = self.vault.follow(link, &self.path);
+        // The note may have been made or moved since the files were looked at.
+        let wrong = matches!(target, Target::Missing(_)) || self.vault.stale();
+        if link.wiki && wrong && self.vault.look_again() {
+            target = self.vault.follow(link, &self.path);
+        }
+        match target {
             Target::Note { path, heading } if path == self.path && !self.piped => {
                 if let Some(h) = heading {
                     self.jump_here(&h);
@@ -4465,6 +4472,65 @@ mod tests {
         press_all(&mut b, "r");
         let text: Vec<String> = b.view.layout.lines.iter().map(|l| l.to_string()).collect();
         assert!(text.iter().any(|l| l.contains("new")), "{text:?}");
+    }
+
+    #[test]
+    fn r_finds_notes_made_moved_or_deleted_since_the_start() {
+        let files = [("a.md", "![[New]] ![[Old]]\n"), ("Old.md", "old\n")];
+        let (mut b, dir) = browser("reload-notes", &files);
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/New.md"), "new\n").unwrap();
+        std::fs::write(dir.join("a.md"), "![[New]]\n").unwrap();
+        press_all(&mut b, "r");
+        let text = |b: &Browser| -> String {
+            let lines = b.view.layout.lines.iter();
+            lines.map(|l| format!("{l}\n")).collect()
+        };
+        assert!(text(&b).contains("new"), "{}", text(&b));
+
+        std::fs::rename(dir.join("Old.md"), dir.join("sub/Old.md")).unwrap();
+        std::fs::remove_file(dir.join("sub/New.md")).unwrap();
+        press_all(&mut b, "r");
+        assert!(!text(&b).contains("new"), "{}", text(&b));
+        assert_eq!(
+            b.vault.follow(&wiki("Old"), &b.path),
+            Target::Note {
+                path: dir.join("sub/Old.md"),
+                heading: None
+            }
+        );
+    }
+
+    #[test]
+    fn following_a_wiki_link_that_is_not_found_looks_again() {
+        let files = [("a.md", "[[New]] [[Old]]\n"), ("Old.md", "old\n")];
+        let (mut b, dir) = browser("follow-again", &files);
+        b.go(Go::Follow(wiki("New")));
+        assert!(status_row(&mut b).starts_with("no note found: New"));
+        std::fs::write(dir.join("New.md"), "new\n").unwrap();
+        b.go(Go::Follow(wiki("New")));
+        assert_eq!(b.path, dir.join("New.md"));
+        // One that moved is not where it was.
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::rename(dir.join("Old.md"), dir.join("sub/Old.md")).unwrap();
+        b.go(Go::Follow(wiki("Old")));
+        assert_eq!(b.path, dir.join("sub/Old.md"));
+        // One that was deleted is not found.
+        b.go(Go::Back);
+        std::fs::remove_file(dir.join("sub/Old.md")).unwrap();
+        b.go(Go::Follow(wiki("Old")));
+        assert!(status_row(&mut b).starts_with("no note found: Old"));
+    }
+
+    #[test]
+    fn a_moved_note_is_followed_rather_than_another_of_its_name() {
+        let files = [("a/a.md", "[[P]]\n"), ("a/P.md", "P\n"), ("b/P.md", "P\n")];
+        let (mut b, dir) = browser("follow-moved", &files);
+        assert!(b.vault.wiki("P", &b.path).is_some());
+        std::fs::create_dir(dir.join("a/sub")).unwrap();
+        std::fs::rename(dir.join("a/P.md"), dir.join("a/sub/P.md")).unwrap();
+        b.go(Go::Follow(wiki("P")));
+        assert_eq!(b.path, dir.join("a/sub/P.md"));
     }
 
     #[test]

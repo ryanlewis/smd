@@ -3630,6 +3630,27 @@ paragraph @21..62
     }
 
     #[test]
+    fn a_tag_alone_on_its_line_leads_to_the_next_block() {
+        let start = |md: &str| {
+            let doc = parse(md);
+            doc.block_start(doc.names[0].1)
+                .map(|at| md[at..].to_string())
+        };
+        let two = Some("two\n".to_string());
+        assert_eq!(start("# One\n<a id=\"x\"></a>\n\ntwo\n"), two);
+        assert_eq!(start("one\n\n<a id=\"x\"></a>\n\ntwo\n"), two);
+        // One at the start of a block in another leads to the inner one.
+        let inner = "<a id=\"x\"></a>two\n";
+        assert_eq!(start(&format!("> {inner}")), Some(inner.to_string()));
+    }
+
+    #[test]
+    fn only_a_cells_tags_lose_the_escape_before_a_bar() {
+        let tag = "<img alt=\"a\\|b\" src=\"x.png\">";
+        assert_eq!(drawn(&format!("see {tag}\n")), ["see [image: a\\|b]"]);
+    }
+
+    #[test]
     fn stray_html_is_text() {
         // The parser does not send it today: HTML comes inside an HTML block.
         use pulldown_cmark::CowStr;

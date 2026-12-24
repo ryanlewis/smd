@@ -385,6 +385,11 @@ mod tests {
             super::cached("", Some(&path), now, |_| Ok(fetched()))
         };
         assert_eq!(cached(now, &|| panic!("fetched")), given_up);
+        // One that is no image is, however new it is.
+        std::fs::write(&path, "no image").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(now).unwrap();
+        assert_eq!(cached(now, &|| png(4, 2)), Png::new(png(4, 2)));
         // One just fetched is not followed by the old copy, nor kept.
         std::fs::write(&path, png(4, 2)).unwrap();
         assert_eq!(cached(now + FRESH * 2, &|| limit.clone()), given_up);

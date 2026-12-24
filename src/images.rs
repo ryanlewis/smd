@@ -906,11 +906,7 @@ pub fn draw_svg(data: &[u8], files: Option<&Files>, shrink: f32) -> Result<Vec<u
         resolver.resolve_data = Box::new(|mime, data, _| web_data(mime, data));
     }
     let tree = resvg::usvg::Tree::from_str(&text, &options).map_err(|e| format!("SVG: {e}"))?;
-    let (w, h) = (tree.size().width(), tree.size().height());
-    let most = (MAX_PIXELS as f32 / (w * h)).sqrt();
-    let scale = SVG_SCALE.min(most) / shrink;
-    // Rounded down, so a shrunk SVG stays within the limit.
-    let (width, height) = ((w * scale) as u32, (h * scale) as u32);
+    let (scale, width, height) = svg_size(tree.size().width(), tree.size().height(), shrink);
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or("SVG has no size")?;
     let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
@@ -923,6 +919,15 @@ pub fn draw_svg(data: &[u8], files: Option<&Files>, shrink: f32) -> Result<Vec<u
         })
         .collect();
     raster::encode(width, height, png::ColorType::Rgba, &pixels)
+}
+
+/// The scale [`draw_svg`] draws an SVG of `w` by `h` at, and the width and
+/// height it then has in pixels.
+fn svg_size(w: f32, h: f32, shrink: f32) -> (f32, u32, u32) {
+    let most = (MAX_PIXELS as f32 / (w * h)).sqrt();
+    let scale = SVG_SCALE.min(most) / shrink;
+    // Rounded down, so a shrunk SVG stays within the limit.
+    (scale, (w * scale) as u32, (h * scale) as u32)
 }
 
 /// An SVG, drawn by [`svg::draw`] in its own process.
@@ -1634,6 +1639,17 @@ pub mod tests {
     }
 
     #[test]
+    fn a_picture_that_cannot_be_looked_at_keeps_the_one_shown() {
+        let dir = TempDir::new("images-loop");
+        let path = dir.join("d.png");
+        let look = || changed(vec![path.clone()], Some((None, 0)));
+        assert!(look().is_err());
+        // It is there, but leads to itself.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        assert_eq!(look(), Ok(None));
+    }
+
+    #[test]
     fn a_failed_image_is_tried_again_on_the_next_reload() {
         let dir = TempDir::new("images-retry");
         let doc = parse("![d](d.png)\n");
@@ -1996,17 +2012,16 @@ pub mod tests {
 
     #[test]
     fn a_huge_svg_is_drawn_smaller() {
-        // An eighth of the size on each side, as the whole takes seconds.
+        for shrink in [1, 2, 8] {
+            let (_, width, height) = svg_size(40_000.0, 20_000.0, shrink as f32);
+            let pixels = u64::from(width * shrink) * u64::from(height * shrink);
+            assert!(pixels <= MAX_PIXELS as u64, "{width} x {height}");
+            assert_eq!(width, height * 2);
+        }
+        // Only the smallest is drawn, as the others take seconds.
         let png = draw_svg(&svg_bytes(40_000, 20_000, ""), None, 8.0).unwrap();
         let png = Png::new(png).unwrap();
-        let pixels = u64::from(png.width * 8) * u64::from(png.height * 8);
-        assert!(
-            pixels <= MAX_PIXELS as u64,
-            "{} x {}",
-            png.width,
-            png.height
-        );
-        assert_eq!(png.width, png.height * 2);
+        assert_eq!((png.width, png.height), (1118, 559));
     }
 
     #[test]

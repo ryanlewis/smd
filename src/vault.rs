@@ -1059,8 +1059,12 @@ mod tests {
         let home = v.path("a/HOME.md");
         let vault = Vault::for_file(&home);
         assert_eq!(vault.wiki("Plan", &home), Some(v.path("a/Plan.md")));
+        // The one in b is not of this name.
+        assert_eq!(vault.wiki("c/a/Plan", &home), None);
+        assert!(!vault.stale());
         std::fs::remove_file(v.path("a/Plan.md")).unwrap();
         assert_eq!(vault.wiki("Plan", &home), Some(v.path("b/Plan.md")));
+        assert!(vault.stale());
     }
 
     #[test]
@@ -1254,6 +1258,15 @@ mod tests {
     }
 
     #[test]
+    fn a_tags_name_is_found_only_with_the_headings_inside_blocks() {
+        let doc = crate::doc::parse("<a name=\"x\"></a>\n\n> # Note\n");
+        for (wanted, at) in [("x", 0), ("note", 20)] {
+            assert_eq!(find_heading(&doc, wanted, true), Some(at));
+            assert_eq!(find_heading(&doc, wanted, false), None);
+        }
+    }
+
+    #[test]
     fn an_exact_heading_wins_over_an_earlier_loose_match() {
         let md = "# v1.10\n\n# v11.0\n\n# C++\n\n# C\n\n# Foo-bar\n\n# Foobar\n";
         assert_eq!(found(md, "v11.0"), Some("# v11.0"));
@@ -1292,6 +1305,7 @@ mod tests {
         assert_eq!(of("The \\[image: x] tag"), "the-image-x-tag");
         // One typed as a shortcode, twice.
         let md = "# :tada: Release\n\n# :tada: Release\n";
+        assert_eq!(nth(md, "#tada: release"), Some(1));
         assert_eq!(nth(md, "tada-release"), Some(1));
         assert_eq!(nth(md, "tada-release-1"), Some(2));
     }

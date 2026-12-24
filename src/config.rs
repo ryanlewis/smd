@@ -12,9 +12,13 @@
 //! # Whether smd takes the mouse, to follow clicked links and scroll with
 //! # the wheel. Without it, links are hyperlinks the terminal opens.
 //! mouse = true
+//! # Whether task checkboxes can be ticked: "toggle" or "read_only".
+//! tasks = "toggle"
 //! # Whether images on the web (http and https) are fetched and shown.
 //! # `--remote-images` and `--no-remote-images` override it.
 //! remote_images = false
+//! # What draws mermaid diagrams: "builtin" or "mmdc".
+//! mermaid = "builtin"
 //! # The widest the text gets, in columns, and where it sits when the
 //! # window is wider: "centre" or "left".
 //! max_width = 100

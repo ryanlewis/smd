@@ -1996,8 +1996,10 @@ pub mod tests {
 
     #[test]
     fn a_huge_svg_is_drawn_smaller() {
-        let png = load_bytes("huge.svg", &svg_bytes(40_000, 20_000, "")).unwrap();
-        let pixels = u64::from(png.width) * u64::from(png.height);
+        // An eighth of the size on each side, as the whole takes seconds.
+        let png = draw_svg(&svg_bytes(40_000, 20_000, ""), None, 8.0).unwrap();
+        let png = Png::new(png).unwrap();
+        let pixels = u64::from(png.width * 8) * u64::from(png.height * 8);
         assert!(
             pixels <= MAX_PIXELS as u64,
             "{} x {}",
@@ -2031,8 +2033,12 @@ pub mod tests {
 
     /// `body` drawn with as much stack as in its own process.
     fn draw_body(body: &str) -> Result<Png, String> {
+        draw_body_with(svg::STACK, body)
+    }
+
+    fn draw_body_with(stack: usize, body: &str) -> Result<Png, String> {
         let data = svg_bytes(9, 9, body);
-        let thread = std::thread::Builder::new().stack_size(svg::STACK);
+        let thread = std::thread::Builder::new().stack_size(stack);
         let drawn = thread.spawn(move || svg(&data, Hrefs::Embedded)).unwrap();
         drawn.join().unwrap()
     }
@@ -2090,7 +2096,10 @@ pub mod tests {
                  <path d='M0 0h9v9' clip-path='url(#c{i})'/>"
             )
         };
-        draw_body(&(0..20_000).map(clip).collect::<String>()).unwrap();
+        // On little stack, which runs out if each goes a level deeper. Many
+        // more, to fill the usual stack, take seconds.
+        let clips: String = (0..2_000).map(clip).collect();
+        draw_body_with(svg::STACK / 32, &clips).unwrap();
     }
 
     #[test]

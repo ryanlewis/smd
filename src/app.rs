@@ -129,8 +129,9 @@ struct Anchor {
     rank: usize,
     /// The top line's offset from the block's first line.
     offset: isize,
-    /// How many lines the block takes.
-    lines: usize,
+    /// Where the block's lines start before they are wrapped, as `unwrapped`
+    /// gives them.
+    lines: Vec<usize>,
 }
 
 impl Anchor {
@@ -331,8 +332,18 @@ impl View {
             start,
             rank,
             offset,
-            lines: blocks[index].rows.len(),
+            lines: self.unwrapped(&blocks[index].rows),
         }
+    }
+
+    /// How far into `rows` each line starts, passing over those that carry on
+    /// a wrapped line, and then the number of rows.
+    fn unwrapped(&self, rows: &std::ops::Range<usize>) -> Vec<usize> {
+        let joins = &self.layout.joins;
+        let carries_on = |i: &usize| joins.binary_search_by_key(&(rows.start + i), |j| j.row);
+        let starts = (1..rows.len()).filter(|i| carries_on(i).is_err());
+        let first = std::iter::once(0);
+        first.chain(starts).chain([rows.len()]).collect()
     }
 
     /// The block `anchor` names in the layout.
@@ -385,12 +396,23 @@ impl View {
         Some(b.rows.start.saturating_add_signed(anchor.offset.min(last)))
     }
 
-    /// `find` in a layout at another width, where the block wraps to another
-    /// number of lines: the line as far through it, to the nearest one.
+    /// `find` in a layout at another width, where lines wrap to another number
+    /// of rows: the row as far through the same line, to the nearest one. A
+    /// block that is not the same lines, such as a table drawn as cards, is
+    /// taken as one line.
     fn find_rewrapped(&self, mut anchor: Anchor) -> Option<usize> {
         if anchor.offset > 0 {
-            let (old, new) = (anchor.lines, self.block(&anchor)?.rows.len());
-            anchor.offset = ((anchor.offset as usize * new + old / 2) / old) as isize;
+            let at = anchor.offset as usize;
+            let old = &anchor.lines;
+            let new = self.unwrapped(&self.block(&anchor)?.rows);
+            let (from, to) = if old.len() == new.len() {
+                let i = old.partition_point(|&start| start <= at) - 1;
+                (old[i]..old[i + 1], new[i]..new[i + 1])
+            } else {
+                (0..old[old.len() - 1], 0..new[new.len() - 1])
+            };
+            let row = ((at - from.start) * to.len() + from.len() / 2) / from.len();
+            anchor.offset = (to.start + row.min(to.len().saturating_sub(1))) as isize;
         }
         self.find(&anchor)
     }
@@ -3661,6 +3683,37 @@ mod tests {
             let word: usize = top(&v)[1..4].parse().unwrap();
             assert!(word.abs_diff(300) <= off, "w{word} at width {width}");
         }
+    }
+
+    #[test]
+    fn a_resize_keeps_the_line_at_the_top_in_a_code_block() {
+        // The first line wraps to many rows and the others do not.
+        let short: String = (0..100).map(|i| format!("short {i}\n")).collect();
+        let code = format!("```\n{}\n{short}```\n\n", "x".repeat(2000));
+        let mut v = new_view(&(code + &paragraphs(20)));
+        v.resize(40, 10);
+        scroll_to(&mut v, "short 10");
+        for width in [200, 80, 40, 41] {
+            v.resize(width, 10);
+            assert_eq!(top(&v).trim(), "short 10", "at width {width}");
+        }
+    }
+
+    #[test]
+    fn a_resize_keeps_the_place_in_a_table_that_turns_into_a_grid() {
+        let rows: String = (0..60)
+            .map(|i| format!("| r{i} | bbbb | cccc | dddd |\n"))
+            .collect();
+        let md = format!("| aaaa | bbbb | cccc | dddd |\n|-|-|-|-|\n{rows}");
+        let mut v = new_view(&md);
+        v.resize(12, 6);
+        let cards = v.layout.lines.len();
+        scroll_to(&mut v, "r30");
+        v.resize(60, 6);
+        assert!(v.layout.lines.len() < cards / 2, "drawn as a grid");
+        let scroll = v.scroll;
+        scroll_to(&mut v, "r30");
+        assert!(scroll.abs_diff(v.scroll) <= 3, "{scroll} for {}", v.scroll);
     }
 
     #[test]

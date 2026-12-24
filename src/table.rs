@@ -694,17 +694,20 @@ impl Builder {
                     ..self.style.clone()
                 },
             ),
-            Event::InlineMath(t) | Event::DisplayMath(t) => (
-                t.to_string(),
-                InlineStyle {
-                    math: true,
-                    ..self.style.clone()
-                },
-            ),
+            Event::InlineMath(t) => (format!("${t}$"), self.math_style()),
+            Event::DisplayMath(t) => (format!("$${t}$$"), self.math_style()),
             Event::SoftBreak | Event::HardBreak => (" ".to_string(), self.style.clone()),
             _ => return None,
         };
         Some((plain_spaces(&run.0), run.1))
+    }
+
+    /// The current style with `math` added.
+    fn math_style(&self) -> InlineStyle {
+        InlineStyle {
+            math: true,
+            ..self.style.clone()
+        }
     }
 
     /// Add a run to the last cell, joined to its last run when their styles
@@ -976,6 +979,15 @@ mod tests {
     }
 
     #[test]
+    fn cells_keep_their_dollar_signs() {
+        let table = Table::parse("| $5-$10 | $100/$200 | $HOME/$USER | $$y$$ | $5 |\n|-|-|-|-|-|");
+        assert_eq!(
+            plain(&table, 80)[1],
+            "│ $5-$10 │ $100/$200 │ $HOME/$USER │ $$y$$ │ $5 │"
+        );
+    }
+
+    #[test]
     fn cells_keep_strikethrough_math_html_and_wiki_links() {
         let table = Table::parse("| ~~a ~b~ c~~ d | $x$ <br> [[n]] |\n|---|---|");
         let plain = InlineStyle::default();
@@ -999,7 +1011,7 @@ mod tests {
             vec![vec![
                 vec![("a b c".into(), struck), (" d".into(), plain.clone())],
                 vec![
-                    ("x".into(), math),
+                    ("$x$".into(), math),
                     (" <br> ".into(), plain),
                     ("n".into(), wiki),
                 ],

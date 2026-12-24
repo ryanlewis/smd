@@ -1,6 +1,10 @@
 //! A small, tolerant scanner for the HTML people write in markdown: tags,
 //! their attributes and comments. It does not build a tree.
 
+use std::borrow::Cow;
+
+use pulldown_cmark::{Event, Parser};
+
 /// One piece of an HTML string.
 #[derive(Debug, PartialEq)]
 pub enum Piece<'a> {
@@ -33,9 +37,9 @@ pub struct Tag<'a> {
 }
 
 impl Tag<'_> {
-    /// The value of the attribute `name`, in any case. An attribute with no
-    /// value has an empty one.
-    pub fn attr(&self, name: &str) -> Option<&str> {
+    /// The value of the attribute `name`, in any case, with its entities
+    /// decoded. An attribute with no value has an empty one.
+    pub fn attr(&self, name: &str) -> Option<Cow<'_, str>> {
         let mut rest = self.attrs;
         loop {
             rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
@@ -52,7 +56,7 @@ impl Tag<'_> {
                 None => ("", after),
             };
             if key.eq_ignore_ascii_case(name) {
-                return Some(value);
+                return Some(decode(value));
             }
             rest = after;
         }
@@ -70,6 +74,31 @@ fn value(s: &str) -> (&str, &str) {
     }
     let end = s.find(char::is_whitespace).unwrap_or(s.len());
     s.split_at(end)
+}
+
+/// `text` with its entities, such as `&amp;` and `&#38;`, as the characters
+/// they stand for, as markdown reads them: each ends in `;`, and an `&` that
+/// starts none is kept.
+pub fn decode(text: &str) -> Cow<'_, str> {
+    let mut parts = text.split('&');
+    let mut out = parts.next().unwrap_or("").to_string();
+    if out.len() == text.len() {
+        return Cow::Borrowed(text);
+    }
+    for part in parts {
+        let end = part.find(|c: char| !c.is_ascii_alphanumeric() && c != '#');
+        let end = end.filter(|&i| part[i..].starts_with(';'));
+        let (name, rest) = part.split_at(end.map_or(0, |i| i + 1));
+        // Only the parser has the list of names, so it reads each entity as
+        // a paragraph of its own.
+        for event in Parser::new(&format!("&{name}")) {
+            if let Event::Text(t) = event {
+                out.push_str(&t);
+            }
+        }
+        out.push_str(rest);
+    }
+    Cow::Owned(out)
 }
 
 /// `html` split into text, comments and tags. A `<` that starts neither is
@@ -225,10 +254,10 @@ mod tests {
             panic!("{pieces:?}");
         };
         assert_eq!(img.raw, html);
-        assert_eq!(img.attr("src"), Some("a b.png"));
-        assert_eq!(img.attr("alt"), Some("it"));
-        assert_eq!(img.attr("width"), Some("200"));
-        assert_eq!(img.attr("hidden"), Some(""));
+        assert_eq!(img.attr("src"), Some("a b.png".into()));
+        assert_eq!(img.attr("alt"), Some("it".into()));
+        assert_eq!(img.attr("width"), Some("200".into()));
+        assert_eq!(img.attr("hidden"), Some("".into()));
         assert_eq!(img.attr("title"), None);
     }
 
@@ -238,9 +267,9 @@ mod tests {
         let [Piece::Tag(a)] = pieces.as_slice() else {
             panic!("{pieces:?}");
         };
-        assert_eq!(a.attr("x"), Some("1"));
-        assert_eq!(a.attr("y"), Some("2"));
-        assert_eq!(a.attr("z"), Some("3"));
+        assert_eq!(a.attr("x"), Some("1".into()));
+        assert_eq!(a.attr("y"), Some("2".into()));
+        assert_eq!(a.attr("z"), Some("3".into()));
     }
 
     #[test]

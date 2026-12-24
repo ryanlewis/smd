@@ -27,7 +27,7 @@ use resvg::usvg::fontdb::Database;
 
 use crate::doc::{Block, BlockKind, FigureKind};
 use crate::theme;
-use crate::{kitty, maths, mermaid, raster, remote};
+use crate::{kitty, maths, mermaid, raster, remote, svg};
 
 /// How long a shared memory object sent to the terminal is left for it to
 /// read. The terminal reads it as soon as it gets the command and removes it;
@@ -70,6 +70,11 @@ impl Png {
             height,
             stamp: None,
         })
+    }
+
+    /// How many pixels it has.
+    pub fn pixels(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
     }
 }
 
@@ -783,7 +788,7 @@ pub fn decode_remote(data: Vec<u8>) -> Result<Png, String> {
     let raster = [b"GIF8".as_slice(), b"\xff\xd8\xff", b"\x89PNG"];
     if raster.iter().any(|magic| data.starts_with(magic)) {
         if data.starts_with(b"\xff\xd8\xff") {
-            return jpeg(&data, GIF_MAX_PIXELS);
+            return jpeg(&data, MAX_PIXELS);
         }
         raster_image(data)
     } else if data.starts_with(b"\x1f\x8b") {
@@ -811,8 +816,8 @@ enum Hrefs<'a> {
     Embedded,
 }
 
-/// The most pixels a GIF's screen may have.
-const GIF_MAX_PIXELS: usize = 40_000_000;
+/// The most pixels an SVG, an image from the web or a GIF's screen may have.
+pub const MAX_PIXELS: usize = 40_000_000;
 
 /// A GIF's first frame, placed on its logical screen, which grows to hold the
 /// frame if it is too small. What the frame does not cover, and its
@@ -831,7 +836,7 @@ fn gif(data: &[u8]) -> Result<Png, String> {
     let frame_width = usize::from(frame.width);
     let width = screen.0.max(left + frame_width);
     let height = screen.1.max(top + usize::from(frame.height));
-    if width * height > GIF_MAX_PIXELS {
+    if width * height > MAX_PIXELS {
         return Err("GIF too large".into());
     }
     let mut pixels = vec![0u8; width * height * 4];
@@ -848,26 +853,46 @@ fn gif(data: &[u8]) -> Result<Png, String> {
 /// diagrams are drawn.
 const SVG_SCALE: f32 = 2.0;
 
-/// An SVG, drawn at [`SVG_SCALE`], or smaller to keep within
-/// [`GIF_MAX_PIXELS`]. Images it names are found as `hrefs` says; text is
-/// set in the fonts mermaid labels use.
-fn draw_svg(text: &str, hrefs: Hrefs) -> Result<Png, String> {
+/// Gives a file an SVG names, if it may draw it.
+pub type Files<'a> = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'a;
+
+/// The PNG of an SVG, drawn at [`SVG_SCALE`], or smaller to keep within
+/// [`MAX_PIXELS`]. The images it names come from `files`; with none, it may
+/// use only those inside itself. Text is set in the fonts mermaid labels use.
+pub fn draw_svg(data: &[u8], files: Option<&Files>) -> Result<Vec<u8>, String> {
+    let unzipped;
+    let data = if data.starts_with(b"\x1f\x8b") {
+        unzipped = resvg::usvg::decompress_svgz(data).map_err(|e| format!("SVG: {e}"))?;
+        &unzipped
+    } else {
+        data
+    };
+    let text = std::str::from_utf8(data).map_err(|e| format!("SVG: {e}"))?;
+    let text = css_fallbacks(text);
     let mut options = resvg::usvg::Options {
         fontdb: svg_fonts().clone(),
         ..Default::default()
     };
-    match hrefs {
-        Hrefs::Beside(dir) => options.resources_dir = dir.map(Path::to_path_buf),
-        Hrefs::Embedded => {
-            // usvg reads any other href as a file path; refuse them all.
-            options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-            options.image_href_resolver.resolve_data =
-                Box::new(|mime, data, _| web_data(mime, data));
-        }
+    let resolver = &mut options.image_href_resolver;
+    if let Some(files) = files {
+        resolver.resolve_string = Box::new(move |href, options| {
+            let data = Arc::new(files(href)?);
+            // `text/plain` is told by its bytes.
+            let mime = if svg::is_svg(Path::new(href)) {
+                "image/svg+xml"
+            } else {
+                "text/plain"
+            };
+            (options.image_href_resolver.resolve_data)(mime, data, options)
+        });
+    } else {
+        // usvg reads any other href as a file path; refuse them all.
+        resolver.resolve_string = Box::new(|_, _| None);
+        resolver.resolve_data = Box::new(|mime, data, _| web_data(mime, data));
     }
-    let tree = resvg::usvg::Tree::from_str(text, &options).map_err(|e| format!("SVG: {e}"))?;
+    let tree = resvg::usvg::Tree::from_str(&text, &options).map_err(|e| format!("SVG: {e}"))?;
     let (w, h) = (tree.size().width(), tree.size().height());
-    let most = (GIF_MAX_PIXELS as f32 / (w * h)).sqrt();
+    let most = (MAX_PIXELS as f32 / (w * h)).sqrt();
     let scale = SVG_SCALE.min(most);
     // Rounded down, so a shrunk SVG stays within the limit.
     let (width, height) = ((w * scale) as u32, (h * scale) as u32);
@@ -882,103 +907,20 @@ fn draw_svg(text: &str, hrefs: Hrefs) -> Result<Png, String> {
             [c.red(), c.green(), c.blue(), c.alpha()]
         })
         .collect();
-    Png::new(raster::encode(
-        width,
-        height,
-        png::ColorType::Rgba,
-        &pixels,
-    )?)
+    raster::encode(width, height, png::ColorType::Rgba, &pixels)
 }
 
-/// The stack an SVG is drawn with. One of [`SVG_MAX_LEVELS`] takes up to a
-/// quarter of it, or half in a debug build. What is not used takes no memory.
-const SVG_STACK: usize = 128 << 20;
-
-/// The most levels an SVG may have, as [`svg_levels`] counts them.
-const SVG_MAX_LEVELS: usize = 10_000;
-
-/// An SVG, drawn by [`draw_svg`] on a thread with room for its levels, as
-/// usvg goes down them by recursion. One with too many is refused, as running
-/// out of stack ends smd.
+/// An SVG, drawn by [`svg::draw`] in its own process.
 fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
-    let unzipped;
-    let data = if data.starts_with(b"\x1f\x8b") {
-        unzipped = resvg::usvg::decompress_svgz(data).map_err(|e| format!("SVG: {e}"))?;
-        &unzipped
-    } else {
-        data
+    let dir = match hrefs {
+        Hrefs::Beside(dir) => dir.map(Path::to_path_buf),
+        Hrefs::Embedded => None,
     };
-    let text = std::str::from_utf8(data).map_err(|e| format!("SVG: {e}"))?;
-    let text = css_fallbacks(text);
-    if svg_levels(&text) > SVG_MAX_LEVELS {
-        return Err("SVG: nested too deeply".into());
-    }
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name(JOB_THREAD.into())
-            .stack_size(SVG_STACK)
-            .spawn_scoped(scope, || draw_svg(&text, hrefs))
-            .map_err(|e| format!("SVG: {e}"))?
-            .join()
-            .unwrap_or_else(|panic| panic::resume_unwind(panic))
-    })
-}
-
-/// How many levels the SVG `text` has: those of the document, and those of
-/// each element that others are drawn with, such as a clip path or a pattern,
-/// as each may be drawn with the next. Of those that lead to no other, only
-/// the deepest counts. 0 when it cannot be read, which is left for usvg to say.
-fn svg_levels(text: &str) -> usize {
-    use resvg::usvg::roxmltree::{Document, Node, ParsingOptions};
-    let options = ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let Ok(xml) = Document::parse_with_options(text, options) else {
-        return 0;
-    };
-    let used = ["clipPath", "mask", "pattern", "marker", "filter"];
-    let elements: Vec<_> = xml.descendants().filter(|n| n.is_element()).collect();
-    // A style sheet may give any element a link.
-    let sheet = elements.iter().any(|n| n.has_tag_name("style"));
-    let links = |n: &Node| {
-        let mut all = n.attributes();
-        sheet || all.any(|a| a.name() == "href" || a.value().contains("url("))
-    };
-    // The elements with a link, theirs or one they may inherit.
-    let mut linked = HashSet::new();
-    for node in &elements {
-        let parent = node.parent_element();
-        if links(node) || parent.is_some_and(|p| linked.contains(&p.id())) {
-            linked.insert(node.id());
-        }
-    }
-    // The levels under each element, which comes before those inside it.
-    let mut under = HashMap::new();
-    let (mut levels, mut deepest) = (0, 0);
-    for node in elements.iter().rev() {
-        let own = 1 + under.remove(&node.id()).unwrap_or(0);
-        let parent = node.parent_element();
-        let link = linked.contains(&node.id());
-        if parent.is_none() || (link && used.contains(&node.tag_name().name())) {
-            levels += own;
-        } else if used.contains(&node.tag_name().name()) {
-            deepest = own.max(deepest);
-        }
-        if let Some(parent) = parent {
-            let most = under.entry(parent.id()).or_insert(0);
-            *most = own.max(*most);
-            // One with a link inside it leads there too.
-            if link {
-                linked.insert(parent.id());
-            }
-        }
-    }
-    levels + deepest
+    svg::draw(data.to_vec(), dir)
 }
 
 /// A `data:` image inside an SVG from the web: a PNG, JPEG, GIF or WebP no
-/// larger than [`GIF_MAX_PIXELS`], as its header says. Not an SVG, as usvg
+/// larger than [`MAX_PIXELS`], as its header says. Not an SVG, as usvg
 /// would unzip a gzipped one with no limit on its size.
 fn web_data(mime: &str, data: Arc<Vec<u8>>) -> Option<resvg::usvg::ImageKind> {
     use resvg::usvg::ImageKind;
@@ -990,7 +932,7 @@ fn web_data(mime: &str, data: Arc<Vec<u8>>) -> Option<resvg::usvg::ImageKind> {
             .map(|size| (size.width, size.height))
             .ok()?,
     };
-    if width.saturating_mul(height) > GIF_MAX_PIXELS {
+    if width.saturating_mul(height) > MAX_PIXELS {
         return None;
     }
     match mime {
@@ -1078,7 +1020,7 @@ fn var_closing_brackets(text: &str) -> HashMap<usize, usize> {
 /// The fonts SVG text is set in: the proportional ones mermaid labels use,
 /// for every family but monospace, and the monospace one code uses. Read
 /// once. Named fonts an SVG asks for that are not here fall back to these.
-fn svg_fonts() -> &'static Arc<Database> {
+pub fn svg_fonts() -> &'static Arc<Database> {
     static FONTS: OnceLock<Arc<Database>> = OnceLock::new();
     FONTS.get_or_init(|| {
         let mut db = Database::new();
@@ -1472,7 +1414,7 @@ pub mod tests {
             .write_image_data(&vec![0; (side * side / 8) as usize])
             .unwrap();
         writer.finish().unwrap();
-        assert!((side * side) as usize > GIF_MAX_PIXELS);
+        assert!((side * side) as usize > MAX_PIXELS);
         let small = raster::encode(1, 1, png::ColorType::Grayscale, &[0]).unwrap();
         let body = format!(
             "<image xlink:href='{}' width='5' height='3' preserveAspectRatio='none'/>\
@@ -1817,7 +1759,7 @@ pub mod tests {
         let png = load_bytes("huge.svg", &svg_bytes(40_000, 20_000, "")).unwrap();
         let pixels = u64::from(png.width) * u64::from(png.height);
         assert!(
-            pixels <= GIF_MAX_PIXELS as u64,
+            pixels <= MAX_PIXELS as u64,
             "{} x {}",
             png.width,
             png.height
@@ -1847,8 +1789,12 @@ pub mod tests {
         }
     }
 
+    /// `body` drawn with as much stack as in its own process.
     fn draw_body(body: &str) -> Result<Png, String> {
-        svg(&svg_bytes(9, 9, body), Hrefs::Embedded)
+        let data = svg_bytes(9, 9, body);
+        let thread = std::thread::Builder::new().stack_size(svg::STACK);
+        let drawn = thread.spawn(move || svg(&data, Hrefs::Embedded)).unwrap();
+        drawn.join().unwrap()
     }
 
     fn nested(tag: &str, n: usize) -> String {
@@ -1878,56 +1824,6 @@ pub mod tests {
         draw_body(&format!("<text>{}</text>", nested("tspan", 3000))).unwrap();
         draw_body(&chain("clipPath", "clip-path", 2000)).unwrap();
         draw_body(&chain("pattern", "fill", 2000)).unwrap();
-    }
-
-    #[test]
-    fn an_svg_nested_too_deeply_fails() {
-        for body in [
-            format!("<text>{}</text>", nested("tspan", 50_000)),
-            chain("clipPath", "clip-path", 20_000),
-            chain("pattern", "fill", 20_000),
-        ] {
-            let error = draw_body(&body).unwrap_err();
-            assert_eq!(error, "SVG: nested too deeply");
-        }
-    }
-
-    #[test]
-    fn levels_are_counted_in_the_text_that_is_drawn() {
-        // Not XML until the fallback is put in.
-        let deep = nested("tspan", 50_000);
-        let error = draw_body(&format!("<text>var(<,{deep})</text>")).unwrap_err();
-        assert_eq!(error, "SVG: nested too deeply");
-    }
-
-    #[test]
-    fn levels_are_those_of_the_document_and_of_what_it_is_drawn_with() {
-        let svg = |body: &str| String::from_utf8(svg_bytes(9, 9, body)).unwrap();
-        let levels = |body: &str| svg_levels(&svg(body));
-        assert_eq!(levels(""), 1);
-        assert_eq!(levels("<g><g/><g><g/></g></g><g/>"), 4);
-        let mask = "<mask id='a'><g><path/></g></mask>";
-        assert_eq!(levels(mask), 4 + 3);
-        // Two that lead to no other are never gone down together.
-        assert_eq!(levels(&format!("<defs>{mask}{mask}</defs>")), 5 + 3);
-        // The first leads to the second, and the second to nothing: by an
-        // attribute, a style, a link, a style sheet or what it inherits.
-        let first = [
-            "<mask id='a'><g mask='url(#b)'/></mask>",
-            "<mask id='a'><g style='mask: url(#b)'/></mask>",
-            "<mask id='a'><use href='#b'/></mask>",
-            "<g fill='url(#b)'><mask id='a'><g/></mask></g>",
-        ];
-        for first in first {
-            assert_eq!(
-                levels(&format!("<g>{first}</g>{mask}")),
-                levels(&format!("<g>{first}</g>")) + 3,
-                "{first}"
-            );
-        }
-        let sheet = "<style>g { mask: url(#b) }</style>";
-        assert_eq!(levels(&format!("{sheet}{mask}{mask}")), 4 + 3 + 3);
-        assert_eq!(svg_levels("not an SVG"), 0);
     }
 
     #[test]

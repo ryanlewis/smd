@@ -43,8 +43,8 @@ const STALE_TMP: Duration = Duration::from_hours(1);
 /// How long one diagram may take before it is given up on.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Diagrams drawn at once. Each `mmdc` starts a browser, and merman keeps a
-/// core busy.
+/// Diagrams drawn at once, and SVGs. Each `mmdc` starts a browser, and merman
+/// and an SVG each keep a core busy.
 const MAX_RUNNING: usize = 4;
 
 /// What draws the diagrams.
@@ -119,7 +119,7 @@ fn draw(
         return Ok(png);
     }
     let data = {
-        let _slot = Slot::take();
+        let _slot = RUNNING.take();
         render()?
     };
     let png = Png::new(data.clone()).map_err(|e| format!("mermaid: {by} gave {e}"))?;
@@ -329,7 +329,7 @@ fn run(program: &str, source: &str, theme: Theme, timeout: Duration) -> Result<V
 }
 
 /// Kill `child` and everything in its process group.
-fn kill_group(child: &mut std::process::Child) {
+pub(crate) fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: kill(2) takes plain integers and has no memory effects.
@@ -391,26 +391,34 @@ pub(crate) fn cache_root(
     absolute(xdg).or_else(|| home.map(|h| h.join(".cache")))
 }
 
-/// A place among the [`MAX_RUNNING`] renders, given back when dropped.
-struct Slot;
+/// Places for [`MAX_RUNNING`] renders.
+pub(crate) struct Slots(Mutex<usize>, Condvar);
 
-static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// One of the [`Slots`], given back when dropped.
+pub(crate) struct Slot(&'static Slots);
 
-impl Slot {
-    fn take() -> Slot {
-        let (lock, freed) = &RUNNING;
+static RUNNING: Slots = Slots::new();
+
+impl Slots {
+    pub(crate) const fn new() -> Slots {
+        Slots(Mutex::new(0), Condvar::new())
+    }
+
+    /// Wait for a place.
+    pub(crate) fn take(&'static self) -> Slot {
+        let Slots(lock, freed) = self;
         let mut running = lock.lock().unwrap_or_else(PoisonError::into_inner);
         while *running >= MAX_RUNNING {
             running = freed.wait(running).unwrap_or_else(PoisonError::into_inner);
         }
         *running += 1;
-        Slot
+        Slot(self)
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let (lock, freed) = &RUNNING;
+        let Slots(lock, freed) = self.0;
         *lock.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
         freed.notify_one();
     }

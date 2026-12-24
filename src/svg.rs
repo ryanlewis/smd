@@ -1,0 +1,610 @@
+//! Each SVG is drawn in a process of its own, with limits on its time and
+//! memory, so that a bad file cannot slow down or stop smd.
+//!
+//! The process is smd itself, started under the name [`NAME`]. It has a pipe
+//! to smd and one back, and nothing else: no other open files, no
+//! environment, no terminal and nowhere to print. smd sends the SVG as a
+//! frame (a tag, a length and that many bytes) and gets a PNG back. A process
+//! drawing a local SVG may first ask for files the SVG names, which smd reads
+//! for it. One that runs into a limit, crashes or answers anything else gives
+//! no image.
+//!
+//! The process ends when smd does, however that ends, as its input then ends.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+use crate::images::{self, Png};
+use crate::mermaid::{Slots, kill_group};
+
+/// What smd is called when it is started to draw an SVG.
+const NAME: &str = "smd-svg";
+
+/// What the process says first. After an upgrade the file started can be
+/// another version of smd, whose frames may differ.
+const HELLO: &[u8] = concat!("smd-svg ", env!("CARGO_PKG_VERSION"), "\n").as_bytes();
+
+/// How long an SVG may take.
+const TIME: Duration = Duration::from_secs(20);
+
+/// The processor time it may take, in seconds.
+const CPU: u64 = 15;
+
+/// When the process ends by itself, in seconds, if smd has not ended it.
+const ALARM: u32 = 30;
+
+/// The memory it may take, in bytes.
+const MEMORY: isize = 1 << 30;
+
+/// The stack it is drawn with. What is not used takes no memory.
+pub const STACK: usize = 128 << 20;
+
+/// The largest answer read: [`images::MAX_PIXELS`] that did not compress.
+const MAX_ANSWER: u64 = 161 << 20;
+
+/// The largest file read for an SVG, and the most for all it names.
+const MAX_FILE: u64 = 64 << 20;
+const MAX_FILES: u64 = 256 << 20;
+
+/// How the process ends when it runs into its memory limit, or fails.
+const OUT_OF_MEMORY: i32 = 3;
+const FAILED: i32 = 4;
+
+/// The processes running at once.
+static RUNNING: Slots = Slots::new();
+
+// From smd: the SVG, or a file it was asked for.
+const WEB: u8 = b'w';
+const LOCAL: u8 = b'l';
+const FOUND: u8 = b'f';
+const NOT_FOUND: u8 = b'n';
+// To smd: a file's name, or the picture.
+const FILE: u8 = b'?';
+const PNG: u8 = b'p';
+
+fn send(to: &mut impl Write, tag: u8, bytes: &[u8]) -> io::Result<()> {
+    to.write_all(&[tag])?;
+    to.write_all(&(bytes.len() as u64).to_le_bytes())?;
+    to.write_all(bytes)?;
+    to.flush()
+}
+
+/// The next frame, if it holds no more than `most` bytes.
+fn receive(from: &mut impl Read, most: u64) -> io::Result<(u8, Vec<u8>)> {
+    let (mut tag, mut len) = ([0], [0; 8]);
+    from.read_exact(&mut tag)?;
+    from.read_exact(&mut len)?;
+    let len = u64::from_le_bytes(len);
+    if len > most {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    // Room is made as the bytes come, not for what the frame claims.
+    let mut bytes = Vec::new();
+    from.take(len).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    Ok((tag[0], bytes))
+}
+
+/// Draw `svg` as a PNG. One from the web has no `dir`, and may only use
+/// images inside itself; a local one may use files, found from `dir`.
+pub fn draw(svg: Vec<u8>, dir: Option<PathBuf>) -> Result<Png, String> {
+    if cfg!(test) {
+        // The test program is not smd, so it cannot be started to draw one.
+        let read = dir.map(|dir| move |href: &str| read(&dir, Path::new(href), MAX_FILE));
+        let files = read.as_ref().map(|read| read as &images::Files);
+        return Png::new(images::draw_svg(&svg, files)?);
+    }
+    let _slot = RUNNING.take();
+    // On Linux this is the smd that is running, even when an upgrade has
+    // replaced its file.
+    let smd = if cfg!(target_os = "linux") {
+        Ok(PathBuf::from("/proc/self/exe"))
+    } else {
+        // Where smd was started from, which can be relative to its folder.
+        std::env::current_exe().and_then(std::path::absolute)
+    };
+    let mut command = Command::new(smd.map_err(|e| format!("SVG: {e}"))?);
+    command.arg0(NAME);
+    drawn_by(command, svg, dir, TIME).map_err(|e| format!("SVG: {e}"))
+}
+
+/// The answer of `command`, which is ended if it takes longer than `time`.
+fn drawn_by(
+    mut command: Command,
+    svg: Vec<u8>,
+    dir: Option<PathBuf>,
+    time: Duration,
+) -> io::Result<Png> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .current_dir("/")
+        .env_clear();
+    // Its own session, so it has no terminal to reach.
+    // SAFETY: setsid may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        })
+    };
+    let mut child = command.spawn()?;
+    let pipes = child.stdin.take().zip(child.stdout.take());
+    let (tx, rx) = channel();
+    let answer = std::thread::Builder::new()
+        .name(images::JOB_THREAD.into())
+        .spawn(move || {
+            let (to, from) = pipes.expect("piped");
+            let _ = tx.send(talk(to, from, &svg, dir.as_deref()));
+        })
+        .and_then(|_| {
+            let answer = rx.recv_timeout(time);
+            answer.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+        });
+    kill_group(&mut child);
+    let _ = child.wait();
+    let png = Png::new(answer?).map_err(io::Error::other)?;
+    if png.pixels() > images::MAX_PIXELS as u64 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(png)
+}
+
+/// Send the SVG, and any files asked for when there is a `dir`, until the
+/// picture comes.
+fn talk(
+    mut to: impl Write,
+    mut from: impl Read,
+    svg: &[u8],
+    dir: Option<&Path>,
+) -> io::Result<Vec<u8>> {
+    let mut hello = [0; HELLO.len()];
+    from.read_exact(&mut hello)?;
+    if hello != HELLO {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    send(&mut to, if dir.is_some() { LOCAL } else { WEB }, svg)?;
+    let mut left = MAX_FILES;
+    loop {
+        match (receive(&mut from, MAX_ANSWER)?, dir) {
+            ((PNG, png), _) => return Ok(png),
+            ((FILE, href), Some(dir)) => {
+                let href = String::from_utf8_lossy(&href);
+                match read(dir, Path::new(&*href), left.min(MAX_FILE)) {
+                    Some(data) => {
+                        left -= data.len() as u64;
+                        send(&mut to, FOUND, &data)?;
+                    }
+                    None => send(&mut to, NOT_FOUND, &[])?,
+                }
+            }
+            _ => return Err(ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+/// The file `href` names from `dir`, if it has at most `most` bytes and is
+/// one an SVG may draw: an SVG by its name, or a PNG, JPEG, GIF or WebP by
+/// its bytes, whose name has an extension.
+fn read(dir: &Path, href: &Path, most: u64) -> Option<Vec<u8>> {
+    use imagesize::ImageType::{Gif, Jpeg, Png, Webp};
+    href.extension()?.to_str()?;
+    // Not waiting for the other end of a FIFO, nor taking over a terminal.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(dir.join(href))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(most + 1).read_to_end(&mut data).ok()?;
+    let drawn = is_svg(href) || matches!(imagesize::image_type(&data), Ok(Gif | Jpeg | Png | Webp));
+    (drawn && data.len() as u64 <= most).then_some(data)
+}
+
+/// Whether `path` is named as an SVG.
+pub fn is_svg(path: &Path) -> bool {
+    let named = |ext| {
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+    };
+    named("svg") || named("svgz")
+}
+
+/// Whether smd was started to draw an SVG.
+pub fn asked() -> bool {
+    std::env::args_os().next().is_some_and(|name| name == NAME)
+}
+
+/// Draw the SVG that comes on stdin.
+pub fn serve() -> ! {
+    // SAFETY: alarm takes a number and has no memory effects.
+    unsafe { libc::alarm(ALARM) };
+    end_quietly();
+    if close_inherited().is_err() {
+        end(FAILED);
+    }
+    // Before the limits, which leave no more files to open.
+    images::svg_fonts();
+    if !limit(CPU) {
+        end(FAILED);
+    }
+    let (tx, rx) = channel();
+    let drawing = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            let mut out = io::stdout();
+            let Ok((mode, svg)) = rx.recv() else {
+                end(FAILED);
+            };
+            let pipes = Mutex::new((io::stdout(), rx));
+            let files = |href: &str| {
+                let (out, frames) = &mut *pipes.lock().ok()?;
+                send(out, FILE, href.as_bytes()).ok()?;
+                let (tag, data) = frames.recv().ok()?;
+                (tag == FOUND).then_some(data)
+            };
+            let files: Option<&images::Files> = if mode == LOCAL { Some(&files) } else { None };
+            let sent =
+                images::draw_svg(&svg, files).is_ok_and(|png| send(&mut out, PNG, &png).is_ok());
+            end(if sent { 0 } else { FAILED });
+        });
+    if drawing.is_err() || io::stdout().write_all(HELLO).is_err() {
+        end(FAILED);
+    }
+    // Read to its end, which comes when smd ends.
+    let mut input = io::stdin().lock();
+    while let Ok(frame) = receive(&mut input, u64::MAX) {
+        let _ = tx.send(frame);
+    }
+    end(FAILED)
+}
+
+/// End the process at once: nothing is allocated, dropped or flushed.
+fn end(code: i32) -> ! {
+    // SAFETY: _exit does not return and touches no memory.
+    unsafe { libc::_exit(code) }
+}
+
+/// Have a crash end the process like any other failure, with no core dump or
+/// crash report.
+fn end_quietly() {
+    extern "C" fn crashed(_: libc::c_int) {
+        end(FAILED);
+    }
+    std::panic::set_hook(Box::new(|_| end(FAILED)));
+    // SAFETY: the handler only calls _exit, which a signal handler may. It
+    // runs on the stack std gives each thread for its own, as the thread's
+    // may be full.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = crashed as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_ONSTACK;
+        for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Close every file but stdin, stdout and stderr. smd marks its own to be
+/// closed, but on macOS another thread can start a process before it has.
+fn close_inherited() -> io::Result<()> {
+    let number =
+        |entry: io::Result<std::fs::DirEntry>| entry.ok()?.file_name().to_str()?.parse().ok();
+    // All of them first, as one is that of the folder being read.
+    let open: Vec<libc::c_int> = std::fs::read_dir("/dev/fd")?.filter_map(number).collect();
+    for fd in open.into_iter().filter(|&fd| fd > libc::STDERR_FILENO) {
+        // SAFETY: nothing in this process has a file open yet.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
+}
+
+/// Limit this process to `cpu` seconds of processor time and [`MEMORY`],
+/// and let it open or write no files. False if that fails.
+fn limit(cpu: u64) -> bool {
+    let limit = |what, most: u64| {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls are given a valid rlimit.
+        unsafe {
+            if libc::getrlimit(what, &mut limit) != 0 {
+                return false;
+            }
+            limit.rlim_max = limit.rlim_max.min(most);
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(what, &limit) == 0
+        }
+    };
+    COUNTING.store(true, Ordering::Relaxed);
+    // For memory that is not allocated through [`Memory`]. macOS has no such
+    // limit.
+    let mapped = !cfg!(target_os = "linux") || limit(libc::RLIMIT_AS, 2 * MEMORY as u64);
+    mapped
+        && limit(libc::RLIMIT_CPU, cpu)
+        && limit(libc::RLIMIT_CORE, 0)
+        && limit(libc::RLIMIT_FSIZE, 0)
+        && limit(libc::RLIMIT_NOFILE, 0)
+}
+
+/// The system's allocator, which in a process that draws an SVG counts what
+/// is allocated and ends the process past [`MEMORY`].
+pub struct Memory;
+
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static USED: AtomicIsize = AtomicIsize::new(0);
+
+/// Count `size` more bytes, or fewer when it is negative.
+fn count(size: isize) {
+    if COUNTING.load(Ordering::Relaxed)
+        && USED.fetch_add(size, Ordering::Relaxed).saturating_add(size) > MEMORY
+    {
+        end(OUT_OF_MEMORY);
+    }
+}
+
+// SAFETY: every call is passed on to the system's allocator as it came. No
+// layout is larger than isize::MAX, so the casts keep its size.
+unsafe impl GlobalAlloc for Memory {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as isize);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as isize);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // Both are there while the bytes are copied.
+        count(size as isize);
+        let at = unsafe { System.realloc(at, layout, size) };
+        count(-(layout.size() as isize));
+        at
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(at, layout) };
+        count(-(layout.size() as isize));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::images::tests::png;
+    use crate::testdir::TempDir;
+    use std::time::Instant;
+
+    /// Longer than anything here takes on a busy machine.
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// What `script` answers, run by sh in place of smd.
+    fn stand_in(script: &str, dir: Option<PathBuf>, time: Duration) -> io::Result<Png> {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        drawn_by(command, b"<svg/>".to_vec(), dir, time)
+    }
+
+    /// A script that prints `bytes`.
+    fn print(bytes: &[u8]) -> String {
+        let octal: String = bytes.iter().map(|b| format!("\\{b:03o}")).collect();
+        format!("printf '{octal}'")
+    }
+
+    /// Ends a script that has answered, so that it still takes the SVG.
+    const WAIT: &str = "; read line";
+
+    fn frame(tag: u8, bytes: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        send(&mut frame, tag, bytes).unwrap();
+        frame
+    }
+
+    #[test]
+    fn a_frame_is_read_only_whole_and_within_its_limit() {
+        let whole = frame(PNG, b"abc");
+        assert_eq!(receive(&mut &whole[..], 3).unwrap(), (PNG, b"abc".to_vec()));
+        assert!(receive(&mut &whole[..], 2).is_err());
+        assert!(receive(&mut &whole[..11], 3).is_err());
+        assert!(receive(&mut &whole[..5], 3).is_err());
+    }
+
+    #[test]
+    fn a_picture_is_taken_only_whole_and_in_frames_this_version_knows() {
+        let answer = |hello: &[u8], frames: &[u8], then: &str| {
+            let script = print(&[hello, frames].concat()) + then;
+            stand_in(&script, None, LONG).map_err(|e| e.kind())
+        };
+        let good = frame(PNG, &png(4, 3));
+        let whole = |frames: &[u8]| answer(HELLO, frames, WAIT);
+        assert_eq!(whole(&good), Ok(Png::new(png(4, 3)).unwrap()));
+        // The most pixels an SVG is drawn with, and more.
+        assert!(whole(&frame(PNG, &png(8000, 5000))).is_ok());
+        assert!(whole(&frame(PNG, &png(8000, 5001))).is_err());
+
+        let answer = |hello, frames: &[u8]| answer(hello, frames, "");
+        assert!(answer(b"smd-svg 0.0.0\n", &good).is_err());
+        assert!(answer(b"", b"any other text, longer than a frame").is_err());
+        assert!(answer(HELLO, &frame(PNG, b"not a PNG")).is_err());
+        assert!(answer(HELLO, &frame(b'x', &png(4, 3))).is_err());
+        assert!(answer(HELLO, &good[..good.len() - 1]).is_err());
+        // Refused for its length, before any of it is read.
+        let claim = [&[PNG][..], &(MAX_ANSWER + 1).to_le_bytes()].concat();
+        assert_eq!(answer(HELLO, &claim), Err(ErrorKind::InvalidData));
+    }
+
+    #[test]
+    fn a_process_that_crashes_or_does_not_start_gives_no_picture() {
+        assert!(stand_in("kill -SEGV $$", None, LONG).is_err());
+        assert!(stand_in("exit 1", None, LONG).is_err());
+        let gone = Command::new("/no/such/program");
+        assert!(drawn_by(gone, Vec::new(), None, LONG).is_err());
+    }
+
+    #[test]
+    fn a_process_that_takes_too_long_is_ended_with_what_it_started() {
+        let dir = TempDir::new("svg-time");
+        let script = format!(
+            "(sleep 2; echo late > '{}') & wait",
+            dir.join("late").display()
+        );
+        let started = Instant::now();
+        let answer = stand_in(&script, None, Duration::from_millis(100));
+        assert_eq!(answer.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!dir.join("late").exists());
+    }
+
+    #[test]
+    fn a_process_starts_with_no_environment_and_no_terminal() {
+        let script = format!(
+            "[ -z \"$HOME$USER$SHELL\" ] && [ \"$PWD\" = / ] && ! (: < /dev/tty) 2>&- && {}{WAIT}",
+            print(&[HELLO, &frame(PNG, &png(4, 3))].concat())
+        );
+        stand_in(&script, None, LONG).unwrap();
+    }
+
+    #[test]
+    fn only_a_local_svg_is_given_the_files_it_asks_for() {
+        let dir = TempDir::new("svg-files");
+        std::fs::write(dir.join("a.png"), png(1, 1)).unwrap();
+        // Asks for a file, then gives the picture if it is sent one: past the
+        // SVG's frame of 15 bytes comes the file's tag.
+        let script = format!(
+            "{}; [ \"$(dd bs=1 skip=15 count=1 2>&-)\" = f ] && {}{WAIT}",
+            print(&[HELLO, &frame(FILE, b"a.png")].concat()),
+            print(&frame(PNG, &png(4, 3)))
+        );
+        assert!(stand_in(&script, Some(dir.to_path_buf()), LONG).is_ok());
+        let refused = stand_in(&script, None, LONG).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_file_is_read_only_if_an_svg_may_draw_it() {
+        let dir = TempDir::new("svg-read");
+        let read = |name: &str| read(&dir, Path::new(name), 24);
+        let picture = png(1, 1)[..24].to_vec();
+        for name in ["a.png", "a.txt", "no-extension"] {
+            std::fs::write(dir.join(name), &picture).unwrap();
+        }
+        // Told by its bytes, but its name must have an extension.
+        assert_eq!(read("a.png"), Some(picture.clone()));
+        assert_eq!(read("a.txt"), Some(picture));
+        assert_eq!(read("no-extension"), None);
+        std::fs::write(dir.join("notes.txt"), "private").unwrap();
+        assert_eq!(read("notes.txt"), None);
+        // An SVG is told by its name.
+        std::fs::write(dir.join("a.SVGZ"), "any").unwrap();
+        assert_eq!(read("a.SVGZ"), Some(b"any".to_vec()));
+        std::fs::write(dir.join("large.png"), png(1, 1)).unwrap();
+        assert_eq!(read("large.png"), None);
+
+        assert_eq!(read("none.svg"), None);
+        std::fs::create_dir(dir.join("folder.svg")).unwrap();
+        assert_eq!(read("folder.svg"), None);
+        std::os::unix::fs::symlink("/dev/zero", dir.join("device.svg")).unwrap();
+        assert_eq!(read("device.svg"), None);
+        let fifo = std::ffi::CString::new(dir.join("fifo.svg").to_str().unwrap()).unwrap();
+        // SAFETY: fifo is a valid path for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // No one writes to it, and this does not wait for that.
+        assert_eq!(read("fifo.svg"), None);
+    }
+
+    /// The limit [`limited`] is to run into, when this test program was
+    /// started for that.
+    const CASE: &str = "SMD_TEST_LIMIT";
+
+    /// Not a test of its own: [`a_process_ends_at_its_limits`] runs it in a
+    /// process of its own, which does not survive it.
+    #[test]
+    fn limited() {
+        let Ok(case) = std::env::var(CASE) else {
+            return;
+        };
+        fn deep(n: u64) -> u64 {
+            std::hint::black_box([n; 64])[0] + if n == 0 { 0 } else { deep(n + 1) }
+        }
+        end_quietly();
+        close_inherited().unwrap();
+        assert!(limit(1));
+        match case.as_str() {
+            "memory" => {
+                let held: Vec<Vec<u8>> =
+                    (0..(2 * MEMORY) >> 20).map(|_| vec![0; 1 << 20]).collect();
+                std::hint::black_box(held);
+            }
+            "within" => {
+                // What is given back does not count.
+                for _ in 0..8 {
+                    std::hint::black_box(vec![0u8; MEMORY as usize / 2]);
+                }
+                let mut grown = std::hint::black_box(vec![0u8; 1 << 20]);
+                grown.reserve_exact(MEMORY as usize / 2);
+                std::hint::black_box(grown);
+                end(7);
+            }
+            "processor" => loop {
+                std::hint::spin_loop();
+            },
+            "stack" => {
+                std::hint::black_box(deep(1));
+            }
+            "panic" => panic!("on purpose"),
+            "files" => {
+                if File::open("/dev/null").is_err() {
+                    end(7);
+                }
+            }
+            _ => unreachable!("{case}"),
+        }
+        end(8);
+    }
+
+    #[test]
+    fn a_process_ends_at_its_limits() {
+        use std::os::unix::process::ExitStatusExt;
+        let run = |case: &str| {
+            let started = Instant::now();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "svg::tests::limited", "--nocapture"])
+                .env(CASE, case)
+                .output()
+                .unwrap();
+            // A crash report would take longer, and print something.
+            assert!(started.elapsed() < LONG, "{case}: {:?}", started.elapsed());
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{case}");
+            out.status
+        };
+        assert_eq!(run("memory").code(), Some(OUT_OF_MEMORY));
+        assert_eq!(run("within").code(), Some(7));
+        assert_eq!(run("files").code(), Some(7));
+        assert_eq!(run("stack").code(), Some(FAILED));
+        assert_eq!(run("panic").code(), Some(FAILED));
+        let signal = run("processor").signal();
+        assert!(
+            matches!(signal, Some(libc::SIGXCPU | libc::SIGKILL)),
+            "{signal:?}"
+        );
+    }
+}

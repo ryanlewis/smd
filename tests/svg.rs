@@ -385,7 +385,7 @@ fn drawing(name: &str) -> (Screen, Vec<u32>) {
     let mut note = String::from("# Large\n\n");
     for i in 0..12 {
         let file = format!("{i}.svg");
-        std::fs::write(dir.join(&file), svg(40_000 + i, 20_000, "")).unwrap();
+        std::fs::write(dir.join(&file), svg(2000 + i, 1000, "")).unwrap();
         note += &format!("![large]({file})\n\n");
     }
     let mut screen = Screen::new(Path::new(SMD), &dir, &note, &[]);
@@ -405,7 +405,7 @@ fn drawing(name: &str) -> (Screen, Vec<u32>) {
 fn all_end(children: &[u32]) {
     let started = Instant::now();
     while processes().iter().any(|p| children.contains(&p.0)) {
-        assert!(started.elapsed() < Duration::from_secs(2), "{children:?}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{children:?}");
         std::thread::sleep(Duration::from_millis(10));
     }
 }

@@ -930,6 +930,10 @@ fn inline_style(base: Style, style: &InlineStyle) -> Style {
     if style.kbd {
         s = s.add_modifier(Modifier::REVERSED);
     }
+    // Text with no raised or lowered form.
+    if style.superscript || style.subscript {
+        s = s.add_modifier(Modifier::DIM);
+    }
     if style.code {
         s = s.fg(Color::Yellow);
     }
@@ -992,22 +996,9 @@ struct Units {
 
 impl Units {
     fn text(&mut self, text: &str, inline: &InlineStyle, base: Style) {
-        let mut style = inline_style(base, inline);
         self.open = self.link(inline.link.as_ref());
-        let raised = match (inline.superscript, inline.subscript) {
-            (true, _) => Some(script(text, SUPERSCRIPT)),
-            (_, true) => Some(script(text, SUBSCRIPT)),
-            _ => None,
-        };
-        let text = match raised {
-            Some(Some(raised)) => raised,
-            // Not every character has a raised or lowered form.
-            Some(None) => {
-                style = style.add_modifier(Modifier::DIM);
-                text.to_string()
-            }
-            None => text.to_string(),
-        };
+        let (text, inline) = scripted(text, inline);
+        let style = inline_style(base, &inline);
         for c in text.chars() {
             // Code keeps its spaces and is not broken at them, and nor is
             // text at a no-break space.
@@ -1111,6 +1102,23 @@ const SUBSCRIPT: (&str, &str) = (
     "0123456789+-=()aehijklmnoprstuvx",
     "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ",
 );
+
+/// `text` in its raised or lowered form and no longer styled as such, when
+/// `style` is superscript or subscript and every character has one.
+/// Otherwise it is as it was, and [`inline_style`] dims it.
+pub(crate) fn scripted(text: &str, style: &InlineStyle) -> (String, InlineStyle) {
+    let raised = match (style.superscript, style.subscript) {
+        (true, _) => script(text, SUPERSCRIPT),
+        (_, true) => script(text, SUBSCRIPT),
+        _ => None,
+    };
+    let mut style = style.clone();
+    if raised.is_some() {
+        style.superscript = false;
+        style.subscript = false;
+    }
+    (raised.unwrap_or_else(|| text.to_string()), style)
+}
 
 /// `text` in the forms in `table`, if every character but a space has one.
 fn script(text: &str, (from, to): (&str, &str)) -> Option<String> {
@@ -3195,6 +3203,55 @@ graph TD
         assert_eq!(
             styled(&lines),
             ["[H₂O ²ⁿ |][Q|DIM][ |][Ctrl|REVERSED][ |][u|UNDERLINED][ |][a b|DIM]"]
+        );
+    }
+
+    #[test]
+    fn html_in_a_table_cell_reads_as_in_a_paragraph() {
+        let html = "H<sub>2</sub>O <sup>Q</sup> <kbd>Ctrl</kbd> <b>b <i>i</i></b> <u>u</u> \
+                    <s>s</s> <a href=\"x\">l</a> <x>y</x> <img src=\"i.png\" alt=\"A\"> z";
+        let paragraph = styled(&render(&parse(html), 80, &no_images()).lines).remove(0);
+        let table = format!("| h |\n|---|\n| {html} |\n| <b>open | </b>\n| c |");
+        let lines = styled(&render(&parse(&table), 80, &no_images()).lines);
+        assert!(lines[3].contains(&paragraph), "{paragraph}\n{}", lines[3]);
+        // A tag left open ends with its cell.
+        assert!(lines[4].contains("[open|BOLD]"), "{}", lines[4]);
+        assert!(lines[5].contains("[c"), "{}", lines[5]);
+        assert!(!lines[5].contains("BOLD"), "{}", lines[5]);
+        assert_eq!(spots(&table, 80).len(), 1);
+    }
+
+    #[test]
+    fn an_escaped_pipe_in_html_in_a_table_cell_is_a_pipe() {
+        let md = "| <a href=\"u?q=a\\|b\">l</a> <img src=\"i.png\" alt=\"a \\| b\"> <x y=\"\\|\"> |\n|---|\n";
+        assert_eq!(plain(md, 60)[1], "│ l [image: a | b] <x y=\"|\"> │");
+        assert_eq!(spots(md, 60), [("u?q=a|b".to_string(), vec![(1, 2..3)])]);
+    }
+
+    #[test]
+    fn a_comment_in_a_table_cell_is_hidden() {
+        assert_eq!(
+            plain(
+                "| x <!-- hidden --> y | z <!-- c --> |\n|---|---|\n| <!-- a --> | w |\n",
+                40
+            ),
+            [
+                "┌─────┬───┐",
+                "│ x y │ z │",
+                "├─────┼───┤",
+                "│     │ w │",
+                "└─────┴───┘"
+            ]
+        );
+    }
+
+    #[test]
+    fn links_either_side_of_a_br_in_a_table_cell_take_their_own_cells() {
+        let md = "| [aa](x)<br>b [cc](y) | d |\n|---|---|\n| 1 | [2](z) |\n";
+        let link = |dest: &str, row, cols| (dest.to_string(), vec![(row, cols)]);
+        assert_eq!(
+            spots(md, 40),
+            [link("x", 1, 2..4), link("y", 2, 4..6), link("z", 4, 9..10)]
         );
     }
 

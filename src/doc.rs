@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use pulldown_cmark::{
-    CodeBlockKind, CowStr, Event, LinkType, MetadataBlockKind, Options, Parser, Tag, TagEnd,
+    Alignment, CodeBlockKind, CowStr, Event, LinkType, MetadataBlockKind, Options, Parser, Tag,
+    TagEnd,
 };
 
 use crate::html::{self, Piece};
@@ -390,7 +391,7 @@ fn other_theme(theme: Theme) -> &'static str {
 
 /// What an image tag stands for.
 #[derive(Debug, PartialEq)]
-pub enum Embed {
+enum Embed {
     /// An embedded note, shown as a link to it.
     Note(Link),
     /// An image, loaded from [`image_src`].
@@ -399,7 +400,7 @@ pub enum Embed {
 
 /// What an image tag to `dest` stands for. A wiki embed of anything but an
 /// image file embeds a note.
-pub fn embed(dest: &str, wiki: bool) -> Embed {
+fn embed(dest: &str, wiki: bool) -> Embed {
     if !wiki {
         return Embed::Image;
     }
@@ -428,7 +429,7 @@ pub fn image_src(dest: &str, wiki: bool) -> String {
 /// loses a backslash at its end, which is left there when the pipe before an
 /// alias is escaped, `\|`, as it must be in a table. The rest is
 /// [`tidy_dest`].
-pub fn link_dest(dest: &str, wiki: bool) -> Cow<'_, str> {
+fn link_dest(dest: &str, wiki: bool) -> Cow<'_, str> {
     let dest = if wiki {
         dest.strip_suffix('\\').unwrap_or(dest)
     } else {
@@ -960,6 +961,8 @@ struct Builder<'a> {
     strikethrough: u32,
     links: Vec<Link>,
     in_table: bool,
+    /// Whether in a cell read by [`table_cells`].
+    in_cell: bool,
     /// The image being read: its source, alt text so far, and whether it is a
     /// wiki embed.
     image: Option<(String, String, bool)>,
@@ -1181,6 +1184,7 @@ impl<'a> Builder<'a> {
             strikethrough: 0,
             links: Vec::new(),
             in_table: false,
+            in_cell: false,
             image: None,
             image_depth: 0,
             gap: false,
@@ -1416,7 +1420,11 @@ impl<'a> Builder<'a> {
             code.push_str(text);
         } else {
             let text = typed_dashes(self.source, range.clone()).unwrap_or(text);
-            self.prose(text, range);
+            if self.in_cell {
+                self.plain(text, range);
+            } else {
+                self.prose(text, range);
+            }
         }
     }
 
@@ -1809,10 +1817,17 @@ impl<'a> Builder<'a> {
     /// an image and formatting tags and `<a>` style the text. Any other tag
     /// stays as text.
     fn inline_html(&mut self, html: &str, range: Range<usize>) {
-        for piece in html::pieces(html) {
+        // The parser leaves the escape before a cell's `|` only in HTML.
+        let html = if self.in_cell {
+            Cow::Owned(html.replace("\\|", "|"))
+        } else {
+            Cow::Borrowed(html)
+        };
+        for piece in html::pieces(&html) {
             match piece {
                 Piece::Text(text) => self.text(text, self.style(), range.clone()),
-                Piece::Comment(_) => {}
+                // A cell keeps its spaces, so only one is left around it.
+                Piece::Comment(_) => self.gap |= self.in_cell,
                 Piece::Tag(tag) => {
                     if !self.html_tag(&tag, range.clone()) {
                         self.text(tag.raw, self.style(), range.clone());
@@ -2405,7 +2420,7 @@ fn comments(source: &str, options: Options) -> Vec<Range<usize>> {
     pairs.iter().map(|&[open, close]| open..close + 2).collect()
 }
 
-pub fn is_wiki(link_type: LinkType) -> bool {
+fn is_wiki(link_type: LinkType) -> bool {
     matches!(link_type, LinkType::WikiLink { .. })
 }
 
@@ -2461,10 +2476,46 @@ fn table_source(source: &str, range: Range<usize>) -> String {
     out
 }
 
+/// The alignments and rows of cells of the first table in `source`, the
+/// header first. A cell is read as a paragraph is, but for highlights and
+/// tags, which stay as written.
+pub fn table_cells(source: &str) -> (Vec<Alignment>, Vec<Vec<Vec<Inline>>>) {
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_MATH
+        | Options::ENABLE_WIKILINKS
+        | Options::ENABLE_SMART_PUNCTUATION;
+    let mut builder = Builder::new(source);
+    let mut aligns = Vec::new();
+    let mut rows: Vec<Vec<Vec<Inline>>> = Vec::new();
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Table(found)) => aligns = found,
+            Event::Start(Tag::TableHead | Tag::TableRow) => rows.push(Vec::new()),
+            Event::Start(Tag::TableCell) => {
+                builder.in_cell = true;
+                builder
+                    .stack
+                    .push(Frame::new(FrameKind::Paragraph(None), range));
+            }
+            Event::End(TagEnd::TableCell) => {
+                builder.in_cell = false;
+                let cell = builder.stack.pop().map(|frame| frame.inlines);
+                if let Some(row) = rows.last_mut() {
+                    row.extend(cell);
+                }
+            }
+            event if builder.in_cell => builder.event(event, range),
+            _ => {}
+        }
+    }
+    (aligns, rows)
+}
+
 /// The dashes at `range` of `source` as typed, when smart punctuation made a
 /// dash of them but they come straight before a letter or digit, as in
 /// `--force`.
-pub fn typed_dashes(source: &str, range: Range<usize>) -> Option<&str> {
+fn typed_dashes(source: &str, range: Range<usize>) -> Option<&str> {
     let typed = source.get(range.clone())?;
     let dashes = typed.len() > 1 && typed.bytes().all(|b| b == b'-');
     let next = source[range.end..].chars().next();
@@ -2473,7 +2524,7 @@ pub fn typed_dashes(source: &str, range: Range<usize>) -> Option<&str> {
 
 /// Text from the parser in a link to `link`, if any, with [`shortcodes`]
 /// swapped for emoji, unless it is an autolink's, whose text is its address.
-pub fn with_emoji<'a>(text: &'a str, link: Option<&Link>) -> Cow<'a, str> {
+fn with_emoji<'a>(text: &'a str, link: Option<&Link>) -> Cow<'a, str> {
     if link.is_some_and(|l| l.dest == text) {
         Cow::Borrowed(text)
     } else {

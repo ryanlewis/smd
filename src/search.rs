@@ -499,6 +499,14 @@ mod tests {
     }
 
     #[test]
+    fn the_lines_of_a_cell_with_a_break_are_searched_one_at_a_time() {
+        let md = "| a | b |\n| - | - |\n| one<br>two | c |\n";
+        assert_eq!(found(md, "one"), [at(3, 2..5)]);
+        assert_eq!(found(md, "two"), [at(4, 2..5)]);
+        assert_eq!(found(md, "one two"), []);
+    }
+
+    #[test]
     fn a_term_wrapped_over_two_lines_is_found_in_two_pieces() {
         // At 40 columns "nine" goes to the second line.
         let md = "one two three four five six seven eight nine ten\n";

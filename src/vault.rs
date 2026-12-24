@@ -11,7 +11,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::doc::{Block, BlockKind, Link, is_image, tidy_dest};
+use unicode_width::UnicodeWidthChar;
+
+use crate::doc::{Block, BlockKind, Inline, Link, is_image, tidy_dest};
+use crate::html::{self, Piece};
 
 /// The most files indexed, so a file outside a vault in a huge folder does
 /// not walk the whole disk.
@@ -23,7 +26,8 @@ const SKIP: &[&str] = &[".obsidian", ".git", ".trash", "node_modules", "target"]
 /// Where following a link leads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// A file to open in smd, and the heading to scroll to, if any.
+    /// A file to open in smd, and the heading to scroll to, if any. One from
+    /// a wiki link has a `#` in front, as it is looked up by its text first.
     Note {
         path: PathBuf,
         heading: Option<String>,
@@ -94,7 +98,8 @@ impl Vault {
                     .trim()
                     .to_string()
             })
-            .filter(|h| !h.is_empty() && !h.starts_with('^'));
+            .filter(|h| !h.is_empty() && !h.starts_with('^'))
+            .map(|h| if link.wiki { format!("#{h}") } else { h });
         if name.is_empty() {
             return match heading {
                 Some(h) => Target::Heading(h),
@@ -301,9 +306,145 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
+/// A heading as a link's `#heading` is looked up.
+struct Heading<'a> {
+    text: String,
+    typed: &'a str,
+    /// GitHub's address for it.
+    address: String,
+    /// Where it starts in the source.
+    at: usize,
+    /// Whether it is inside another block, such as a quote or list.
+    nested: bool,
+}
+
+/// Where the heading that `wanted`, from a [`Target`], leads to starts in
+/// `source`, the note `blocks` were read from. The heading with that address
+/// on GitHub wins, then one whose text is `wanted`, then the first that
+/// matches loosely. For a wiki link the address comes last, as Obsidian has
+/// none. Headings inside quotes, lists and the like always count towards
+/// GitHub's numbers, but are found only when `nested` is set.
+pub fn find_heading(source: &str, blocks: &[Block], wanted: &str, nested: bool) -> Option<usize> {
+    let mut all = Vec::new();
+    headings(source, blocks, false, &mut all);
+    number(&mut all);
+    all.retain(|h| nested || !h.nested);
+    let (wiki, wanted) = (wanted.starts_with('#'), wanted.trim_start_matches('#'));
+    let lower = wanted.to_lowercase();
+    let address = |h: &Heading| h.address == wanted;
+    let same = |h: &Heading| h.text.trim().to_lowercase() == lower;
+    // One with `:tada:` in it is shown with an emoji, so what was typed is
+    // looked at too.
+    let loose = |h: &Heading| heading_matches(&h.text, wanted) || heading_matches(h.typed, wanted);
+    let order: [&dyn Fn(&Heading) -> bool; 3] = if wiki {
+        [&same, &loose, &address]
+    } else {
+        [&address, &same, &loose]
+    };
+    let found = order.iter().find_map(|is| all.iter().find(|h| is(h)));
+    found.map(|h| h.at)
+}
+
+/// Add the headings in `blocks` to `out`, in order.
+fn headings<'a>(source: &'a str, blocks: &[Block], nested: bool, out: &mut Vec<Heading<'a>>) {
+    for b in blocks {
+        match &b.kind {
+            BlockKind::Heading { content, .. } => {
+                let text = content.iter().map(|i| match i {
+                    Inline::Text { text, .. } => text.as_str(),
+                    Inline::Break => " ",
+                });
+                let typed = source.get(b.span.clone()).unwrap_or("");
+                out.push(Heading {
+                    address: address(content, typed),
+                    text: text.collect(),
+                    typed,
+                    at: b.span.start,
+                    nested,
+                });
+            }
+            BlockKind::Quote(inner)
+            | BlockKind::Callout { blocks: inner, .. }
+            | BlockKind::Details { blocks: inner, .. } => headings(source, inner, true, out),
+            BlockKind::List { items, .. } => {
+                for item in items {
+                    headings(source, &item.blocks, true, out);
+                }
+            }
+            BlockKind::Definition { definitions, .. } => {
+                for details in definitions {
+                    headings(source, details, true, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// GitHub's address for a heading, before any number: in lower case, with
+/// `-` for each space and without punctuation, images or HTML tags. An emoji
+/// typed as `:tada:` is in it as `tada`.
+fn address(content: &[Inline], typed: &str) -> String {
+    let mut text = String::new();
+    for inline in content {
+        match inline {
+            Inline::Text { text: t, style } if !style.code => {
+                // `&lt;b>` and `\<b>` are text that only looks like a tag.
+                let is_tag = |raw| typed.contains(raw) && !typed.contains(&format!("\\{raw}"));
+                let kept = html::pieces(t).into_iter().filter(|p| match p {
+                    Piece::Tag(tag) => !is_tag(tag.raw),
+                    _ => true,
+                });
+                text.extend(kept.map(|p| p.source()));
+            }
+            Inline::Text { text: t, .. } => text.push_str(t),
+            Inline::Break => text.push(' '),
+        }
+    }
+    // An image is in the text as `[image: alt]`.
+    while !typed.contains("[image: ")
+        && let Some(start) = text.find("[image: ")
+    {
+        let mut open = 0;
+        let end = text[start..].find(|c| {
+            open += i32::from(c == '[') - i32::from(c == ']');
+            open == 0
+        });
+        text.replace_range(start..end.map_or(text.len(), |e| start + e + 1), "");
+    }
+    for code in typed.split(':') {
+        if let Some(emoji) = emojis::get_by_shortcode(code) {
+            text = text.replacen(emoji.as_str(), code, 1);
+        }
+    }
+    // GitHub keeps digits, but not `²`, `½` or `①`. It keeps marks that join
+    // the letter before them, which take no room.
+    let digit = |c: char| c.is_numeric() && !matches!(c, '²'..='¾' | '⁰'..='㋿');
+    let kept =
+        |&c: &char| c.is_alphabetic() || digit(c) || "-_".contains(c) || c.width() == Some(0);
+    let dashed = text.to_lowercase().replace(' ', "-");
+    dashed.chars().filter(kept).collect()
+}
+
+/// Number the addresses that repeat an earlier one, as GitHub does: `usage`,
+/// `usage-1`, `usage-2`, passing over any already taken.
+fn number(headings: &mut [Heading]) {
+    // Each address taken, and the last number put after it.
+    let mut taken: HashMap<String, usize> = HashMap::new();
+    for h in headings {
+        let plain = h.address.clone();
+        while taken.contains_key(&h.address) {
+            let last = taken.entry(plain.clone()).or_default();
+            *last += 1;
+            h.address = format!("{plain}-{last}");
+        }
+        taken.insert(h.address.clone(), 0);
+    }
+}
+
 /// Whether heading text matches a link's `#heading`. Case, spaces and
 /// punctuation are ignored, so `#my-heading` finds "My heading".
-pub fn heading_matches(text: &str, wanted: &str) -> bool {
+fn heading_matches(text: &str, wanted: &str) -> bool {
     let key = |s: &str| -> String {
         s.chars()
             .filter(|c| c.is_alphanumeric())
@@ -388,11 +529,11 @@ mod tests {
         let home = v.path("HOME.md");
         assert_eq!(
             vault.follow(&wiki("Plan#Next steps"), &home),
-            note(v.path("Plan.md"), Some("Next steps"))
+            note(v.path("Plan.md"), Some("#Next steps"))
         );
         assert_eq!(
             vault.follow(&wiki("#Tasks"), &home),
-            Target::Heading("Tasks".into())
+            Target::Heading("#Tasks".into())
         );
         assert_eq!(
             vault.follow(&wiki("Plan#^abc123"), &home),
@@ -407,7 +548,7 @@ mod tests {
         // Spaces around the name and before the heading are dropped.
         assert_eq!(
             vault.follow(&wiki(" Plan #Next steps "), &home),
-            note(v.path("Plan.md"), Some("Next steps"))
+            note(v.path("Plan.md"), Some("#Next steps"))
         );
         assert!(heading_matches("✅ Next steps!", "next-steps"));
         assert!(!heading_matches("Next", "next-steps"));
@@ -471,7 +612,7 @@ mod tests {
         // A block reference after a heading goes to the heading.
         assert_eq!(
             vault.follow(&wiki("Plan#Goals#^abc"), &home),
-            note(v.path("Plan.md"), Some("Goals"))
+            note(v.path("Plan.md"), Some("#Goals"))
         );
         assert_eq!(
             vault.follow(&md("Plan.md#Goals#^abc"), &home),
@@ -479,7 +620,7 @@ mod tests {
         );
         assert_eq!(
             vault.follow(&wiki("#Goals#^abc"), &home),
-            Target::Heading("Goals".into())
+            Target::Heading("#Goals".into())
         );
         // With no heading before it, the whole link is a block reference.
         assert_eq!(
@@ -500,7 +641,7 @@ mod tests {
         // Wiki headings are not percent-decoded.
         assert_eq!(
             vault.follow(&wiki("#100%25"), &home),
-            Target::Heading("100%25".into())
+            Target::Heading("#100%25".into())
         );
     }
 
@@ -527,7 +668,7 @@ mod tests {
         // Space before the block reference is not part of the heading.
         assert_eq!(
             vault.follow(&wiki("Plan#Goals #^abc"), &home),
-            note(plan.clone(), Some("Goals"))
+            note(plan.clone(), Some("#Goals"))
         );
         assert_eq!(
             vault.follow(&md("Plan.md#Goals%20#^abc"), &home),
@@ -888,6 +1029,89 @@ mod tests {
         assert!(!heading_matches("Anything", "---"));
         assert!(!heading_matches("", ""));
         assert!(!heading_matches("Intro two", "intro"));
+    }
+
+    /// The line of the heading in `md` that `#wanted` leads to.
+    fn found<'a>(md: &'a str, wanted: &str) -> Option<&'a str> {
+        let at = find_heading(md, &crate::doc::parse(md).blocks, wanted, true)?;
+        md[at..].lines().next()
+    }
+
+    /// The number of the heading in `md` that `#wanted` leads to, from 1.
+    fn nth(md: &str, wanted: &str) -> Option<usize> {
+        let at = find_heading(md, &crate::doc::parse(md).blocks, wanted, true)?;
+        Some(md[..at].matches("# ").count() + 1)
+    }
+
+    #[test]
+    fn repeated_headings_are_numbered_as_on_github() {
+        let md = "# Usage\n\n# Usage\n\n> # Usage\n\n# Other\n\n# Usage\n";
+        assert_eq!(nth(md, "usage"), Some(1));
+        assert_eq!(nth(md, "Usage"), Some(1));
+        assert_eq!(nth(md, "usage-1"), Some(2));
+        assert_eq!(nth(md, "usage-2"), Some(3));
+        assert_eq!(nth(md, "usage-3"), Some(5));
+        assert_eq!(nth(md, "usage-4"), None);
+        // Punctuation is not in an address, so these repeat one another.
+        let md = "# C\n\n# C#\n\n# C++\n";
+        assert_eq!(nth(md, "c"), Some(1));
+        assert_eq!(nth(md, "c-1"), Some(2));
+        assert_eq!(nth(md, "c-2"), Some(3));
+    }
+
+    #[test]
+    fn a_heading_that_ends_in_a_number_keeps_or_loses_its_address_as_on_github() {
+        let md = "# Usage 1\n\n# Usage\n\n# Usage\n";
+        assert_eq!(nth(md, "usage-1"), Some(1));
+        assert_eq!(nth(md, "usage-2"), Some(3));
+        // github-slugger's own cases, taken from GitHub.
+        let md = "# echo\n\n# echo\n\n# echo 1\n\n# echo-1\n\n# echo\n";
+        assert_eq!(nth(md, "echo-1"), Some(2));
+        assert_eq!(nth(md, "echo-1-1"), Some(3));
+        assert_eq!(nth(md, "echo-1-2"), Some(4));
+        assert_eq!(nth(md, "echo-2"), Some(5));
+    }
+
+    #[test]
+    fn an_exact_heading_wins_over_an_earlier_loose_match() {
+        let md = "# v1.10\n\n# v11.0\n\n# C++\n\n# C\n\n# Foo-bar\n\n# Foobar\n";
+        assert_eq!(found(md, "v11.0"), Some("# v11.0"));
+        assert_eq!(found(md, "v1.10"), Some("# v1.10"));
+        assert_eq!(found(md, "C"), Some("# C"));
+        // On GitHub "C++" has the address `c` here, and "C" has `c-1`.
+        assert_eq!(found(md, "c"), Some("# C++"));
+        assert_eq!(found(md, "c-1"), Some("# C"));
+        assert_eq!(found(md, "c++"), Some("# C++"));
+        assert_eq!(found(md, "foobar"), Some("# Foobar"));
+        // The first of several loose matches.
+        assert_eq!(found(md, "foo bar"), Some("# Foo-bar"));
+    }
+
+    #[test]
+    fn addresses_keep_what_github_keeps() {
+        let of = |heading: &str| {
+            let mut all = Vec::new();
+            let md = format!("# {heading}\n");
+            headings(&md, &crate::doc::parse(&md).blocks, false, &mut all);
+            all.remove(0).address
+        };
+        assert_eq!(of("Foo & Bar"), "foo--bar");
+        assert_eq!(of("snake_case: a.b"), "snake_case-ab");
+        assert_eq!(of("Привет 日本語"), "привет-日本語");
+        assert_eq!(of("हिन्दी"), "हिन्दी");
+        assert_eq!(of("\u{1f389} Release"), "-release");
+        assert_eq!(of("Area in m²"), "area-in-m");
+        assert_eq!(of("½ ① 5₂"), "--5");
+        assert_eq!(of("Ⅳ ٣ ３ 〇"), "ⅳ-٣-３-〇");
+        assert_eq!(of("![logo [x]](logo.png) Setup"), "-setup");
+        assert_eq!(of("<img src=\"a.png\" alt=\"b\"> Setup"), "-setup");
+        assert_eq!(of("<font color=\"red\">Red</font> hat"), "red-hat");
+        assert_eq!(of("`Vec<u8>` and Vec&lt;T&gt; \\<b>"), "vecu8-and-vect-b");
+        assert_eq!(of("The \\[image: x] tag"), "the-image-x-tag");
+        // One typed as a shortcode, twice.
+        let md = "# :tada: Release\n\n# :tada: Release\n";
+        assert_eq!(nth(md, "tada-release"), Some(1));
+        assert_eq!(nth(md, "tada-release-1"), Some(2));
     }
 
     #[test]

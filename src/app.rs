@@ -777,7 +777,7 @@ impl View {
     /// still there.
     fn refresh_search(&mut self, kept: Option<(Anchor, usize)>) {
         let kept = kept.and_then(|(anchor, nth)| Some((self.block(&anchor)?.rows.clone(), nth)));
-        self.search.refresh(&self.layout, &self.doc, kept);
+        self.search.refresh(&self.layout, kept);
         if self.search.typing {
             self.prompt = Some(self.search.prompt());
         }
@@ -2692,6 +2692,32 @@ mod tests {
     }
 
     #[test]
+    fn headings_in_an_embedded_note_are_found_as_text_and_as_images() {
+        let b = "# Weather\n\n> # Weather\n\n- # Weather\n\n<details open>\n\
+                 <summary>More</summary>\n\n# Weather\n\n</details>\n\n![[c]]\n\nweather\n";
+        let files = [("a.md", "![[b]]\n"), ("b.md", b), ("c.md", "# Weather\n")];
+        let (mut b, _dir) = browser("embed-search", &files);
+        let v = &mut b.view;
+        v.search.term = "weather".into();
+        v.refresh_search(None);
+        assert_eq!(v.search.matches.len(), 6);
+        // Without a font they stay text.
+        if v.layout.headings.is_empty() {
+            return;
+        }
+
+        crate::images::tests::settle(&mut v.images);
+        v.relayout(None);
+        let images = v.layout.blocks.iter().filter(|b| b.image.is_some());
+        let mut rows: Vec<usize> = images.map(|b| b.rows.start).collect();
+        assert_eq!(rows.len(), 5);
+        let last = |l: &Line| l.to_string().contains("weather");
+        rows.push(v.layout.lines.iter().position(last).unwrap());
+        let found: Vec<usize> = v.search.matches.iter().map(|m| m.row).collect();
+        assert_eq!(found, rows);
+    }
+
+    #[test]
     fn a_current_match_in_an_image_heading_is_brought_back_whole() {
         // Pushed out below the view, all three rows of the image come back.
         let mut v = needle_as_an_image_on_row_8();
@@ -3599,6 +3625,27 @@ mod tests {
         assert!(v.jump_to_heading("usage-1"));
         assert_eq!(top(&v), "Usage");
         assert_eq!(v.layout.lines[v.scroll + 2].to_string(), "two");
+    }
+
+    #[test]
+    fn a_nested_wiki_link_goes_to_the_heading_under_the_others() {
+        let steps = "# Two\n\none\n\n# One\n\n## Two\n\ntwo\n\n";
+        let a = format!("{steps}{}", paragraphs(10));
+        let (mut b, _dir) = browser(
+            "nested-links",
+            &[("a.md", &a), ("b.md", "![[a#One#Two]]\n\n[[a#One#Two]]\n")],
+        );
+        let row = |b: &Browser| b.view.layout.lines[b.view.scroll + 2].to_string();
+        b.follow(&wiki("#One#Two"));
+        assert_eq!(row(&b), "two");
+        b.follow(&wiki("#Two"));
+        assert_eq!(row(&b), "one");
+        b.follow(&wiki("b"));
+        b.follow(&wiki("a#One#Two"));
+        assert_eq!(row(&b), "two");
+        b.follow(&wiki("#Two#One"));
+        assert!(status_row(&mut b).starts_with("no heading found: Two#One"));
+        assert_eq!(row(&b), "two");
     }
 
     #[test]

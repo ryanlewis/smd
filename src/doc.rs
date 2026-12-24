@@ -476,6 +476,8 @@ pub fn parse(source: &str) -> Document {
 /// background, such as one of a README's two logos, is left out, with a
 /// link, paragraph, quote, list item or list it leaves empty.
 pub fn parse_for(source: &str, theme: Option<Theme>) -> Document {
+    // Neither subscript nor superscript: `~x~` is strikethrough and `^x^`
+    // text, as on GitHub.
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -483,9 +485,7 @@ pub fn parse_for(source: &str, theme: Option<Theme>) -> Document {
         | Options::ENABLE_WIKILINKS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_DEFINITION_LIST
-        | Options::ENABLE_SMART_PUNCTUATION
-        // Not subscript: `~x~` is strikethrough, as on GitHub.
-        | Options::ENABLE_SUPERSCRIPT;
+        | Options::ENABLE_SMART_PUNCTUATION;
     let mut builder = Builder::new(source);
     builder.hide = theme.map(other_theme);
     // The body is parsed without metadata blocks, which pulldown-cmark would
@@ -535,16 +535,7 @@ pub fn parse_for(source: &str, theme: Option<Theme>) -> Document {
             .map(|(i, (label, _))| (label.clone(), i + 1))
             .collect();
     }
-    let mut events = events().peekable();
-    while let Some((event, range)) = events.next() {
-        // `^^` opens one superscript as `^` does, so only the start of what
-        // is in it tells them apart.
-        if event == Event::Start(Tag::Superscript)
-            && let Some((_, next)) = events.peek()
-        {
-            let carets = source[range.start..next.start].matches('^').count();
-            builder.carets.push("^".repeat(carets));
-        }
+    for (event, range) in events() {
         builder.event(event, range);
     }
     builder.finish()
@@ -1004,8 +995,6 @@ struct Builder<'a> {
     strong: u32,
     strikethrough: u32,
     links: Vec<Link>,
-    /// The `^` or `^^` around each superscript being read, innermost last.
-    carets: Vec<String>,
     /// The image being read: its source, alt text so far, and whether it is a
     /// wiki embed.
     image: Option<(String, String, bool)>,
@@ -1095,8 +1084,8 @@ struct Frame {
     highlight: Option<(usize, InlineStyle)>,
     /// Whether a footnote's definition in it was moved to the end.
     held_footnote: bool,
-    /// Styles opened by inline HTML or `^sup^`, and links opened by
-    /// `<a>`, innermost last. A tag left open ends with its frame.
+    /// Styles opened by inline HTML, and links opened by `<a>`, innermost
+    /// last. A tag left open ends with its frame.
     open: Vec<Open>,
 }
 
@@ -1240,7 +1229,6 @@ impl<'a> Builder<'a> {
             strong: 0,
             strikethrough: 0,
             links: Vec::new(),
-            carets: Vec::new(),
             image: None,
             image_depth: 0,
             gap: false,
@@ -1509,12 +1497,6 @@ impl<'a> Builder<'a> {
             Tag::Emphasis => self.emphasis += 1,
             Tag::Strong => self.strong += 1,
             Tag::Strikethrough => self.strikethrough += 1,
-            // A cell keeps its carets.
-            Tag::Superscript if self.in_cell() => {
-                let carets = self.carets.last().cloned().unwrap_or_default();
-                self.text(&carets, self.style(), range);
-            }
-            Tag::Superscript => self.top().open.push(Open::Superscript),
             Tag::Link {
                 link_type,
                 dest_url,
@@ -1636,15 +1618,6 @@ impl<'a> Builder<'a> {
             TagEnd::Emphasis => self.emphasis = self.emphasis.saturating_sub(1),
             TagEnd::Strong => self.strong = self.strong.saturating_sub(1),
             TagEnd::Strikethrough => self.strikethrough = self.strikethrough.saturating_sub(1),
-            TagEnd::Superscript => {
-                let carets = self.carets.pop().unwrap_or_default();
-                if self.in_cell() {
-                    let end = self.top().span.end;
-                    self.text(&carets, self.style(), end..end);
-                } else {
-                    self.close_open(&Open::Superscript);
-                }
-            }
             TagEnd::Link => {
                 self.links.pop();
             }
@@ -2969,17 +2942,20 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_keeps_its_carets() {
-        for (cell, shown) in [
-            ("x^2^ y", "x^2^ y"),
-            ("^^a^^", "^^a^^"),
-            ("^^a^ b^", "^^a^ b^"),
-            ("^^^a^^^", "^^^a^^^"),
-            ("^\\*a^", "^*a^"),
-            ("^**a**^", "^a^"),
+    fn carets_are_text() {
+        for (md, shown) in [
+            (
+                "^C is a key; the parent is HEAD^.",
+                "^C is a key; the parent is HEAD^.",
+            ),
+            ("x ^2^ y^2^", "x ^2^ y^2^"),
+            ("(^_^) ^^a^^", "(^_^) ^^a^^"),
+            ("a ^*b* c^ d", "a ^b c^ d"),
         ] {
-            let lines = drawn(&format!("^^b^^ c^2^\n\n| {cell} |\n|---|\n"));
-            assert_eq!(lines[3], format!("│ {shown} │"));
+            let lines = drawn(&format!("{md}\n\n## {md}\n\n| {md} |\n|---|\n"));
+            assert_eq!(lines[0], shown);
+            assert_eq!(lines[2], shown);
+            assert_eq!(lines[5], format!("│ {shown} │"));
         }
     }
 
@@ -4473,7 +4449,7 @@ quote @45..55
         );
         assert_outline("para\n:\"x\" y\n", "paragraph @0..12\n  \"para :“x” y\"\n");
         assert_outline("para\n:'x' y\n", "paragraph @0..12\n  \"para :‘x’ y\"\n");
-        assert_outline("p\n:^a^\n", "paragraph @0..7\n  \"p :\"\n  \"a\" sup\n");
+        assert_outline("p\n:^a^\n", "paragraph @0..7\n  \"p :^a^\"\n");
         // Code, maths and link targets get their colon back too.
         assert_outline(
             "para `a\n:b`\n",
@@ -4613,13 +4589,11 @@ paragraph @38..44
     }
 
     #[test]
-    fn markdown_superscript_and_strikethrough_with_one_or_two_tildes() {
+    fn strikethrough_with_one_or_two_tildes() {
         assert_outline(
-            "x ^2^ and ~n~ but ~~struck~~\n",
-            r#"paragraph @0..29
-  "x "
-  "2" sup
-  " and "
+            "x and ~n~ but ~~struck~~\n",
+            r#"paragraph @0..25
+  "x and "
   "n" strike
   " but "
   "struck" strike

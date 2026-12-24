@@ -346,6 +346,26 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_heading_embed_shows_the_section_under_the_first() {
+        let b = "# Two\n\nx\n\n# One\n\n## Two\n\ny\n\n### Deeper\n\n## Three\n\nz\n";
+        let v = TempVault::new(
+            "embed-nested",
+            &[("a.md", "![[b#One#Two]]\n\n![[b#Three#Two]]"), ("b.md", b)],
+        );
+        let doc = v.open("a.md");
+        let BlockKind::Embed { doc: shown, .. } = &doc.blocks[0].kind else {
+            panic!("not embedded: {:?}", doc.blocks);
+        };
+        let text = shown
+            .blocks
+            .iter()
+            .map(|b| shown.source[b.span.clone()].trim());
+        assert_eq!(text.collect::<Vec<_>>(), ["## Two", "y", "### Deeper"]);
+        // One that is not found stays a link.
+        assert!(matches!(doc.blocks[1].kind, BlockKind::Paragraph(_)));
+    }
+
+    #[test]
     fn a_heading_embed_finds_the_heading_a_link_would() {
         let v = TempVault::new(
             "embed-numbered",

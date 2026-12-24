@@ -94,6 +94,8 @@ pub struct BlockRows {
     pub rows: Range<usize>,
     /// The image drawn on those lines, when the block is drawn as one.
     pub image: Option<Placement>,
+    /// The text of a heading, to search it when it is drawn as an image.
+    pub heading: Option<String>,
 }
 
 impl Layout {
@@ -224,10 +226,18 @@ fn block(
 ) {
     let index = ctx.layout.blocks.len();
     let start = ctx.layout.lines.len();
+    let heading = match &block.kind {
+        BlockKind::Heading { content, .. } => Some(content.iter().map(|i| match i {
+            Inline::Text { text, .. } => text.as_str(),
+            Inline::Break => " ",
+        })),
+        _ => None,
+    };
     ctx.layout.blocks.push(BlockRows {
         span: ctx.embedded.clone().unwrap_or_else(|| block.span.clone()),
         rows: start..start,
         image: None,
+        heading: heading.map(Iterator::collect),
     });
     let image = placement(block, width, first, rest, ctx);
     match image {
@@ -1709,8 +1719,7 @@ mod tests {
             end: None,
         };
         assert_eq!(layout.joins, [join]);
-        let doc = parse("> # Going [to it](x.md)\n");
-        let found = crate::search::find("going to", &layout, &doc);
+        let found = crate::search::find("going to", &layout);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].cells, [(0, 2..17), (3, 2..8)]);
     }
@@ -2610,17 +2619,20 @@ mod tests {
                 BlockRows {
                     span: 0..4,
                     rows: 0..1,
-                    image: None
+                    image: None,
+                    heading: None,
                 },
                 BlockRows {
                     span: 5..21,
                     rows: 2..4,
-                    image: Some(image)
+                    image: Some(image),
+                    heading: None,
                 },
                 BlockRows {
                     span: 22..26,
                     rows: 5..6,
-                    image: None
+                    image: None,
+                    heading: None,
                 },
             ]
         );
@@ -2751,8 +2763,8 @@ mod tests {
         for start in ["xxxx", "👍🏽", "👍🏽xx"] {
             let doc = parse(&format!("```\n{start}xxxxx界\n```\n"));
             let layout = layout(&doc, 10, &no_images(), Some(BG), None);
-            assert_eq!(crate::search::find("x界", &layout, &doc).len(), 1);
-            assert_eq!(crate::search::find("x 界", &layout, &doc), []);
+            assert_eq!(crate::search::find("x界", &layout).len(), 1);
+            assert_eq!(crate::search::find("x 界", &layout), []);
         }
     }
 
@@ -2786,7 +2798,7 @@ mod tests {
             vec!["│ mermaid: boom;", "│ showing the source", "│ graph LR"]
         );
         // And the note is searched across its wrap.
-        let found = crate::search::find("boom; showing", &render(&doc, 20, &images), &doc);
+        let found = crate::search::find("boom; showing", &render(&doc, 20, &images));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].rows(), 0..2);
     }
@@ -3175,9 +3187,9 @@ graph TD
     }
 
     #[test]
-    fn html_and_markdown_scripts_keys_and_underline_are_styled() {
+    fn html_scripts_keys_and_underline_are_styled() {
         let lines = render(
-            &parse("H<sub>2</sub>O ^2n^ <sup>Q</sup> <kbd>Ctrl</kbd> <u>u</u> <sub>a b</sub>\n"),
+            &parse("H<sub>2</sub>O <sup>2n</sup> <sup>Q</sup> <kbd>Ctrl</kbd> <u>u</u> <sub>a b</sub>\n"),
             40,
             &no_images(),
         )

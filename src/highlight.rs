@@ -7,7 +7,7 @@ use std::sync::{LazyLock, OnceLock};
 use std::thread;
 
 use ratatui::style::{Color, Modifier, Style};
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
 
@@ -26,6 +26,87 @@ pub fn syntax_set() -> &'static SyntaxSet {
     SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
 }
 
+/// Syntaxes in the set, each with common names for its language, or for one
+/// close to it, that the set does not know. Left out, as the nearest syntax
+/// colours them wrongly: `console` and other sessions, where a quote mark in
+/// the output starts a string, and `assembly`, which is often not x86.
+/// PowerShell has no syntax near it.
+///
+/// The SQL syntax reads a backslash before a quote as an escape, as MySQL
+/// does, so in the other dialects a string that ends in a backslash runs on.
+/// A `sql` block does the same, and such strings are rare.
+const ALIASES: &[(&str, &[&str])] = &[
+    ("Apache Conf", &["apache", "apacheconf"]),
+    ("Batch File", &["batch", "dosbatch"]),
+    (
+        "Bourne Again Shell (bash)",
+        &["shell", "shellscript", "shell-script", "ksh"],
+    ),
+    ("C#", &["csharp", "c-sharp"]),
+    ("C++", &["cplusplus", "arduino", "ino", "cuda"]),
+    ("Clojure", &["clojurescript"]),
+    ("Dockerfile", &["docker", "containerfile"]),
+    ("F#", &["fsharp", "f-sharp"]),
+    ("Fortran (Modern)", &["fortran"]),
+    ("GDScript (Godot Engine)", &["gdscript"]),
+    ("GLSL", &["hlsl"]),
+    ("Git Ignore", &["dockerignore", "npmignore"]),
+    ("Go", &["golang"]),
+    ("Graphviz (DOT)", &["graphviz"]),
+    ("HTML", &["handlebars", "hbs", "mustache"]),
+    ("HTML (EEx)", &["eex", "heex"]),
+    (
+        "HTML (Jinja2)",
+        &["django", "htmldjango", "liquid", "njk", "nunjucks"],
+    ),
+    ("INI", &["dosini", "editorconfig", "systemd"]),
+    ("JSON", &["jsonc", "jsonl", "ndjson", "jsonld", "geojson"]),
+    // JSON5 has single quotes and bare keys, which the JSON syntax does not.
+    ("JavaScript", &["mjs", "cjs", "node", "json5"]),
+    (
+        "Lisp",
+        &["elisp", "emacs-lisp", "common-lisp", "commonlisp", "scheme"],
+    ),
+    ("Markdown", &["mdx"]),
+    ("Objective-C", &["objc", "obj-c", "objectivec"]),
+    ("Objective-C++", &["objcpp", "objc++", "objective-cpp"]),
+    ("Pascal", &["delphi"]),
+    (
+        "Python",
+        &["python3", "python2", "py2", "ipython", "cython", "starlark"],
+    ),
+    ("Regular Expression", &["regex", "regexp"]),
+    ("SCSS", &["postcss"]),
+    (
+        "SQL",
+        &[
+            "postgresql",
+            "postgres",
+            "pgsql",
+            "plpgsql",
+            "plsql",
+            "mysql",
+            "mariadb",
+            "sqlite",
+            "tsql",
+        ],
+    ),
+    ("SSH Config", &["ssh-config", "sshconfig"]),
+    // The JavaScript syntax reads the text between tags as code.
+    ("TypeScriptReact", &["jsx", "javascriptreact"]),
+    ("VimL", &["vimscript"]),
+    ("XML", &["plist", "xsl"]),
+];
+
+/// The syntax for `lang`, in any case: by the set's own names, else by alias.
+fn find_syntax<'a>(set: &'a SyntaxSet, lang: &str) -> Option<&'a SyntaxReference> {
+    set.find_syntax_by_token(lang).or_else(|| {
+        let known = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(lang));
+        let (syntax, _) = ALIASES.iter().find(|(_, names)| known(names))?;
+        set.find_syntax_by_name(syntax)
+    })
+}
+
 /// A line's text in pieces, each with its colour.
 pub type Segments = Vec<(String, Style)>;
 
@@ -38,7 +119,7 @@ pub fn highlight(set: Option<&SyntaxSet>, lang: &str, code: &str) -> Option<Vec<
         return Some(diff(code));
     }
     let set = set?;
-    let syntax = set.find_syntax_by_token(lang)?;
+    let syntax = find_syntax(set, lang)?;
     let mut state = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
     let mut out = Vec::new();
@@ -229,5 +310,48 @@ mod tests {
                 "{md:?}"
             );
         }
+    }
+
+    #[test]
+    fn every_alias_is_new_to_the_set_and_has_a_syntax_there() {
+        let set = syntax_set();
+        for (syntax, names) in ALIASES {
+            for name in *names {
+                assert!(set.find_syntax_by_token(name).is_none(), "{name} is known");
+                let found = find_syntax(set, name).map(|s| s.name.as_str());
+                assert_eq!(found, Some(*syntax), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn common_names_the_set_lacks_are_coloured() {
+        let magenta = Style::new().fg(Color::Magenta);
+        for (lang, code, first) in [
+            ("shell", "if true; then ls; fi", "if"),
+            ("Golang", "package main", "package"),
+            ("CSharp", "using System;", "using"),
+            ("docker", "FROM rust:1", "FROM"),
+            ("postgresql", "SELECT 1;", "SELECT"),
+            ("fsharp", "let x = 1", "let"),
+        ] {
+            let lines = highlight(Some(syntax_set()), lang, code).expect(lang);
+            assert_eq!(lines[0][0], (first.to_string(), magenta), "{lang}");
+        }
+    }
+
+    #[test]
+    fn text_in_jsx_tags_is_not_read_as_code() {
+        let code = "const a = <p>Don't</p>;\nconst b = 1;";
+        let lines = highlight(Some(syntax_set()), "jsx", code).unwrap();
+        let keyword = ("const".to_string(), Style::new().fg(Color::Magenta));
+        assert_eq!(lines[1][0], keyword, "{lines:?}");
+    }
+
+    #[test]
+    fn single_quotes_are_strings_in_json5() {
+        let lines = highlight(Some(syntax_set()), "json5", "{ a: 'it' }").unwrap();
+        let string = ("it".to_string(), Style::new().fg(Color::Green));
+        assert!(lines[0].contains(&string), "{lines:?}");
     }
 }

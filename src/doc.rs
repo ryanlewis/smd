@@ -2301,13 +2301,16 @@ pub fn is_wiki(link_type: LinkType) -> bool {
 }
 
 /// The language of a code block: the first word of a fence's info string,
-/// without attributes after a comma such as `rust,no_run`.
+/// without attributes stuck to it, as in `rust,no_run`, `js{1,3}` or
+/// `ts:title`. A number is no language but the start of a range of lines, as
+/// in `1:9:src/app.ts`.
 fn code_lang(kind: CodeBlockKind) -> Option<String> {
     match kind {
         CodeBlockKind::Fenced(info) => info
             .split_whitespace()
             .next()
-            .and_then(|word| word.split(',').next())
+            .and_then(|word| word.split([',', '{', ':']).next())
+            .filter(|name| !name.bytes().all(|b| b.is_ascii_digit()))
             .map(str::to_string),
         CodeBlockKind::Indented => None,
     }
@@ -2654,10 +2657,40 @@ mod tests {
     }
 
     #[test]
+    fn code_language_leaves_out_attributes_stuck_to_it() {
+        for (info, name) in [
+            ("js{1,3}", Some("js")),
+            ("python{linenos=true}", Some("python")),
+            ("rust,ignore", Some("rust")),
+            ("ts:title", Some("ts")),
+            ("c++", Some("c++")),
+            ("c#", Some("c#")),
+            ("F#:a.fs", Some("F#")),
+            ("objective-c++{1}", Some("objective-c++")),
+            // No name, and a range of lines in a file.
+            ("{.js}", None),
+            ("1:9:src/app.ts", None),
+        ] {
+            assert_eq!(
+                kinds(&format!("```{info}\nx\n```\n")),
+                vec![BlockKind::Code {
+                    lang: name.map(str::to_string),
+                    code: "x\n".into()
+                }],
+                "{info}"
+            );
+        }
+    }
+
+    #[test]
     fn figure_fences_ignore_case_and_attributes() {
         for (md, kind) in [
             ("```Mermaid\ngraph TD\n```\n", FigureKind::Mermaid),
             ("```mermaid,foo\ngraph TD\n```\n", FigureKind::Mermaid),
+            (
+                "```mermaid{theme=dark}\ngraph TD\n```\n",
+                FigureKind::Mermaid,
+            ),
             ("```MATH\ngraph TD\n```\n", FigureKind::Math),
         ] {
             assert_eq!(

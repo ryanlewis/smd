@@ -1198,13 +1198,6 @@ fn paragraph_blocks(frame: &mut Frame, span: Range<usize>) -> Vec<Block> {
     if frame.left_out && maths.is_empty() && images.is_empty() && !other {
         return Vec::new();
     }
-    // Tags such as `<a name="x"></a>` draw nothing. A no-break space, or a
-    // space in code, does.
-    let plain = InlineStyle::default();
-    let blank = |i: &Inline| matches!(i, Inline::Text { text, style } if *style == plain && text.trim_ascii().is_empty());
-    if maths.is_empty() && images.is_empty() && inlines.iter().all(blank) {
-        return Vec::new();
-    }
     if maths.is_empty() && images.len() == 1 && !other {
         let (src, alt, wiki) = images.remove(0);
         return vec![Block {
@@ -1228,6 +1221,14 @@ fn paragraph_blocks(frame: &mut Frame, span: Range<usize>) -> Vec<Block> {
         kind: BlockKind::Paragraph(inlines),
         span,
     }]
+}
+
+/// Whether `block` is a paragraph with nothing to show. A no-break space, or
+/// a space in code, is something.
+fn is_blank(block: &Block) -> bool {
+    let plain = InlineStyle::default();
+    let blank = |i: &Inline| matches!(i, Inline::Text { text, style } if *style == plain && text.trim_ascii().is_empty());
+    matches!(&block.kind, BlockKind::Paragraph(inlines) if inlines.iter().all(blank))
 }
 
 impl<'a> Builder<'a> {
@@ -1712,7 +1713,12 @@ impl<'a> Builder<'a> {
             }
             FrameKind::Paragraph(None) => {
                 let blocks = paragraph_blocks(&mut frame, span);
-                self.top().blocks.extend(blocks);
+                // Tags such as `<a name="x"></a>` alone draw nothing, so they
+                // take no room. In a quote or a list they hold its place.
+                let nested = self.stack.len() > 1;
+                if nested || !matches!(&blocks[..], [block] if is_blank(block)) {
+                    self.top().blocks.extend(blocks);
+                }
                 return;
             }
             FrameKind::Item { task, mark } => {

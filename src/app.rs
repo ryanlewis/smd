@@ -3714,8 +3714,6 @@ mod tests {
             (format!("a\n\n{tag}\n\n## b"), "a\n\n## b"),
             (format!("a\n\n{two}\n\n## b"), "a\n\n## b"),
             (format!("{tag}\n\na"), "a"),
-            (format!("- {tag}\n\n  a"), "- a"),
-            (format!("> a\n>\n> {tag}\n\nb"), "> a\n\nb"),
         ] {
             let mut v = view(&md);
             assert_eq!(lines(&v), lines(&view(without)), "{md:?}");
@@ -3725,6 +3723,32 @@ mod tests {
         for shown in ["&nbsp;", "` `"] {
             let md = format!("a\n\n{shown}\n\nb");
             assert_eq!(lines(&view(&md)).len(), 5, "{md:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_holding_only_names_keeps_its_place_in_another_block() {
+        let tag = "<a name=\"x\"></a>";
+        for (md, shown) in [
+            (format!("a\n\n> {tag}\n\nb"), vec!["a", "", "│", "", "b"]),
+            (format!("- a\n- {tag}\n- b"), vec!["• a", "•", "• b"]),
+        ] {
+            let mut v = new_view(&md);
+            v.resize(20, 9);
+            let lines: Vec<_> = v.layout.lines.iter().map(ToString::to_string).collect();
+            assert_eq!(lines, shown, "{md:?}");
+        }
+        // A link to the name goes to its own item or fold, not what is next.
+        let fold = format!("<details><summary>S</summary>\n\nin\n\n{tag}\n\n</details>");
+        for (md, shown) in [
+            (format!("- a\n\n- {tag}\n\n- b"), ["•", "", "• b"]),
+            (fold, ["", "", "b"]),
+        ] {
+            let mut v = new_view(&format!("{0}{md}\n\nb\n\n{0}", paragraphs(10)));
+            v.resize(20, 5);
+            assert!(v.jump_to_heading("x"));
+            let lines = v.layout.lines[v.scroll..].iter().map(ToString::to_string);
+            assert_eq!(lines.take(3).collect::<Vec<_>>(), shown, "{md:?}");
         }
     }
 

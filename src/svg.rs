@@ -615,6 +615,11 @@ pub mod tests {
     /// What [`draw_with`] gives when sh runs one of `scripts` for each try,
     /// and how many it ran.
     fn tries(scripts: [&str; 3]) -> (Result<Png, Failure>, usize) {
+        tries_for(LONG, scripts)
+    }
+
+    /// [`tries`] that may take `time` each.
+    fn tries_for(time: Duration, scripts: [&str; 3]) -> (Result<Png, Failure>, usize) {
         let ran = std::cell::Cell::new(0);
         let command = |memory, shrink| {
             let script = scripts[ran.replace(ran.get() + 1)];
@@ -624,7 +629,7 @@ pub mod tests {
             command.args(["-c", script]);
             Ok(command)
         };
-        let answer = draw_with(command, Vec::new(), None, Duration::from_secs(5));
+        let answer = draw_with(command, Vec::new(), None, time);
         (answer, ran.get())
     }
 
@@ -645,18 +650,14 @@ pub mod tests {
         let (third, ran) = tries(["exit 3", "exit 3", picture]);
         assert!(third.is_ok() && ran == 3, "{third:?} {ran}");
         assert_eq!(tries(["exit 3"; 3]), (Err(Failure::Memory), 3));
-        for other in [
-            "exit 1",
-            "exit 4",
-            "kill -XCPU $$",
-            "echo rubbish",
-            "sleep 9",
-        ] {
+        for other in ["exit 1", "exit 4", "kill -XCPU $$", "echo rubbish"] {
             let (answer, ran) = tries([other, picture, picture]);
             assert!(answer.is_err() && ran == 1, "{other}: {ran}");
             let (answer, ran) = tries(["exit 3", other, picture]);
             assert!(answer.is_err() && ran == 2, "{other}: {ran}");
         }
+        let slow = tries_for(Duration::from_millis(100), ["sleep 9", picture, picture]);
+        assert_eq!(slow, (Err(Failure::GivenUp), 1));
     }
 
     #[test]

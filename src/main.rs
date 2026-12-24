@@ -14,6 +14,7 @@ mod raster;
 mod remote;
 mod render;
 mod search;
+mod svg;
 mod table;
 #[cfg(test)]
 mod testdir;
@@ -29,6 +30,9 @@ use std::time::Duration;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
+
+#[global_allocator]
+static MEMORY: svg::Memory = svg::Memory;
 
 /// A sexy markdown reader for the terminal
 #[derive(Parser)]
@@ -314,6 +318,13 @@ fn set_panic_hook(uploaded: images::Uploaded, mouse: bool) {
 }
 
 fn main() -> ExitCode {
+    // What starts smd can have it ignored, and then no process smd starts
+    // could be waited for.
+    // SAFETY: signal only sets what the signal does, before any thread runs.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    if svg::asked() {
+        svg::serve();
+    }
     let args = arguments();
     let result = smd(args);
     // A run that failed because a stop signal came ends by that signal, as

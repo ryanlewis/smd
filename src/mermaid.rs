@@ -119,7 +119,7 @@ fn draw(
         return Ok(png);
     }
     let data = {
-        let _slot = Slot::take();
+        let _slot = RUNNING.take_while(|| true);
         render()?
     };
     let png = Png::new(data.clone()).map_err(|e| format!("mermaid: {by} gave {e}"))?;
@@ -329,7 +329,7 @@ fn run(program: &str, source: &str, theme: Theme, timeout: Duration) -> Result<V
 }
 
 /// Kill `child` and everything in its process group.
-fn kill_group(child: &mut std::process::Child) {
+pub(crate) fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: kill(2) takes plain integers and has no memory effects.
@@ -391,26 +391,38 @@ pub(crate) fn cache_root(
     absolute(xdg).or_else(|| home.map(|h| h.join(".cache")))
 }
 
-/// A place among the [`MAX_RUNNING`] renders, given back when dropped.
-struct Slot;
+/// Places for so many renders at once.
+pub(crate) struct Slots(Mutex<usize>, Condvar, usize);
 
-static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// One of the [`Slots`], given back when dropped.
+pub(crate) struct Slot(&'static Slots);
 
-impl Slot {
-    fn take() -> Slot {
-        let (lock, freed) = &RUNNING;
+static RUNNING: Slots = Slots::new(MAX_RUNNING);
+
+impl Slots {
+    pub(crate) const fn new(places: usize) -> Slots {
+        Slots(Mutex::new(0), Condvar::new(), places)
+    }
+
+    /// Wait for a place for as long as it is `wanted`.
+    pub(crate) fn take_while(&'static self, wanted: impl Fn() -> bool) -> Option<Slot> {
+        let Slots(lock, freed, places) = self;
         let mut running = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while *running >= MAX_RUNNING {
-            running = freed.wait(running).unwrap_or_else(PoisonError::into_inner);
+        while wanted() {
+            if running.lt(places) {
+                *running += 1;
+                return Some(Slot(self));
+            }
+            let waited = freed.wait_timeout(running, Duration::from_millis(50));
+            running = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
-        *running += 1;
-        Slot
+        None
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let (lock, freed) = &RUNNING;
+        let Slots(lock, freed, _) = self.0;
         *lock.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
         freed.notify_one();
     }

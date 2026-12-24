@@ -220,9 +220,9 @@ const SIZES: [(u32, f32); 6] = [
 /// A run of heading text, and whether it is inline code.
 type Run = (String, bool);
 
-/// The text of a line of a heading as runs. Runs of spaces outside code
-/// become one, except no-break spaces, which are kept as written but for any
-/// at the ends, which draw nothing in an image.
+/// The heading's text as runs. Line breaks become spaces, and runs of spaces
+/// outside code become one, except no-break spaces, which are kept as written
+/// but for any at the ends, which draw nothing in an image.
 fn runs(content: &[Inline]) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::new();
     for inline in content {

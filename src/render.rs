@@ -227,17 +227,14 @@ fn block(
     let index = ctx.layout.blocks.len();
     let start = ctx.layout.lines.len();
     let heading = match &block.kind {
-        BlockKind::Heading { content, .. } => Some(content.iter().map(|i| match i {
-            Inline::Text { text, .. } => text.as_str(),
-            Inline::Break => " ",
-        })),
+        BlockKind::Heading { content, .. } => Some(heading::text(content)),
         _ => None,
     };
     ctx.layout.blocks.push(BlockRows {
         span: ctx.embedded.clone().unwrap_or_else(|| block.span.clone()),
         rows: start..start,
         image: None,
-        heading: heading.map(Iterator::collect),
+        heading,
     });
     let image = placement(block, width, first, rest, ctx);
     match image {

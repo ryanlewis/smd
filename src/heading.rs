@@ -257,6 +257,11 @@ fn runs(content: &[Inline]) -> Vec<Run> {
     out
 }
 
+/// The heading's text as an image of it shows it.
+pub fn text(content: &[Inline]) -> String {
+    runs(content).into_iter().map(|(s, _)| s).collect()
+}
+
 /// Where a piece's glyphs come from.
 #[derive(Clone, Copy)]
 enum Face<'a> {

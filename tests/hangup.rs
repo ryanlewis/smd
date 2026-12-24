@@ -6,56 +6,13 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+mod pty;
+use pty::pty;
 
 /// How long smd may take to end once the terminal is gone.
 const ENDS_WITHIN: Duration = Duration::from_secs(1);
-
-/// A new pseudo-terminal, 80 by 24: its master and its slave. Both are
-/// opened close-on-exec, so an smd another test starts meanwhile cannot
-/// hold the master open, which would keep the pty up. The slave still
-/// reaches smd as its stdin or stdout.
-fn pty() -> (OwnedFd, OwnedFd) {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
-    /// ptsname writes the name to a buffer every caller shares.
-    static PTSNAME: Mutex<()> = Mutex::new(());
-    let open = |path: &std::ffi::OsStr| -> OwnedFd {
-        File::options()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(path)
-            .unwrap()
-            .into()
-    };
-    let master = open("/dev/ptmx".as_ref());
-    let fd = master.as_raw_fd();
-    let size = libc::winsize {
-        ws_row: 24,
-        ws_col: 80,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let _shared = PTSNAME.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: fd is a pty master; ptsname's name is copied before the lock
-    // is let go.
-    let name = unsafe {
-        assert_eq!(libc::grantpt(fd), 0, "{}", std::io::Error::last_os_error());
-        assert_eq!(libc::unlockpt(fd), 0, "{}", std::io::Error::last_os_error());
-        let name = libc::ptsname(fd);
-        assert!(!name.is_null(), "{}", std::io::Error::last_os_error());
-        std::ffi::CStr::from_ptr(name).to_owned()
-    };
-    let slave = open(std::ffi::OsStr::from_bytes(name.to_bytes()));
-    // On the slave, as macOS takes no size on the master before the slave
-    // is open.
-    // SAFETY: TIOCSWINSZ only reads size.
-    let sized = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &size) };
-    assert_eq!(sized, 0, "{}", std::io::Error::last_os_error());
-    (master, slave)
-}
 
 /// Start smd on the slave of a new pty, as its controlling terminal, with
 /// SIGHUP ignored as under `nohup` when `nohup`, and the markdown piped in
@@ -134,18 +91,8 @@ fn ends_when_the_terminal_goes(name: &str, nohup: bool, piped: bool) {
     wait_until_smd_waits_for_keys(&master);
     assert!(child.try_wait().unwrap().is_none(), "smd ended too soon");
     drop(master);
-    let closed = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if closed.elapsed() > ENDS_WITHIN {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("smd was still running {ENDS_WITHIN:?} after its terminal went");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let what = "smd, once its terminal went";
+    let status = pty::ended(&mut child, ENDS_WITHIN, what);
     let errors = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(name)
         .join("errors.txt");

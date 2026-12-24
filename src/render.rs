@@ -1493,7 +1493,7 @@ fn column(x: usize) -> u16 {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::doc::parse;
     use crate::fuzz;

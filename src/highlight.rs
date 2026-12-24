@@ -396,7 +396,7 @@ mod tests {
             "",
         ];
         // Loading them takes most of a second, so only a long run does.
-        let set = std::env::var_os("SMD_FUZZ_SECS").map(|_| syntax_set());
+        let set = fuzz::long().then(syntax_set);
         fuzz::run(300, fuzz::markdown, |rng, code| {
             let lang = rng.pick(LANGS);
             let lang = if set.is_none() { "diff" } else { lang };

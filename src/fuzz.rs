@@ -61,7 +61,7 @@ pub trait Input {
     fn without(&self, cut: Range<usize>) -> Option<Self>
     where
         Self: Sized;
-    /// The input with an `x` at `cut`.
+    /// The input with an `x` in place of the character at `at`.
     fn plainer(&self, at: usize) -> Option<Self>
     where
         Self: Sized;
@@ -180,9 +180,10 @@ fn var(name: &str) -> Option<u64> {
     Some(value.parse().expect("a number"))
 }
 
-/// Whether this is a long run, which the slowest targets keep to.
+/// Whether this is a long run, or one input of it again, which the slowest
+/// targets keep to.
 pub fn long() -> bool {
-    var("SMD_FUZZ_SECS").is_some()
+    var("SMD_FUZZ_SECS").or(var("SMD_FUZZ_SEED")).is_some()
 }
 
 /// Try inputs from `make` with `check`, which panics on one that is handled
@@ -197,6 +198,7 @@ pub fn run<T: Input>(cases: u64, make: impl Fn(&mut Rng) -> T, check: impl Fn(&m
         (Some(_), None) => clock().map_or(0, |d| d.as_micros() as u64),
         (None, None) => 0,
     };
+    let again = seed.is_some();
     let name = std::thread::current().name().unwrap_or("").to_string();
     // Says which input a long run is on when it hangs, or overflows the
     // stack, which ends the process.
@@ -250,10 +252,9 @@ pub fn run<T: Input>(cases: u64, make: impl Fn(&mut Rng) -> T, check: impl Fn(&m
         }
         done += 1;
         seed = seed.wrapping_add(1);
-        let over = match (secs, var("SMD_FUZZ_SEED")) {
-            (Some(secs), _) => start.elapsed() >= Duration::from_secs(secs),
-            (None, Some(_)) => true,
-            (None, None) => done >= cases,
+        let over = match secs {
+            Some(secs) => start.elapsed() >= Duration::from_secs(secs),
+            None => again || done >= cases,
         };
         if over {
             break;

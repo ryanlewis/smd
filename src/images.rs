@@ -1632,6 +1632,17 @@ pub mod tests {
     }
 
     #[test]
+    fn a_picture_that_cannot_be_looked_at_keeps_the_one_shown() {
+        let dir = TempDir::new("images-loop");
+        let path = dir.join("d.png");
+        let look = || changed(vec![path.clone()], Some((None, 0)));
+        assert!(look().is_err());
+        // It is there, but leads to itself.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        assert_eq!(look(), Ok(None));
+    }
+
+    #[test]
     fn a_failed_image_is_tried_again_on_the_next_reload() {
         let dir = TempDir::new("images-retry");
         let doc = parse("![d](d.png)\n");

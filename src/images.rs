@@ -73,6 +73,11 @@ pub type Job = Box<dyn FnOnce() -> Result<Png, String> + Send>;
 /// The name of the threads jobs run on.
 pub const JOB_THREAD: &str = "smd-image";
 
+/// The stack a job has. Drawing an SVG [`SVG_MAX_LEVELS`] deep has been seen
+/// to take 9 MB of it, or 25 MB in a debug build. What is not used takes no
+/// memory.
+const JOB_STACK: usize = 64 << 20;
+
 /// True on a thread running a job.
 pub fn in_job() -> bool {
     std::thread::current().name() == Some(JOB_THREAD)
@@ -287,6 +292,7 @@ impl Images {
         let sent = key.clone();
         std::thread::Builder::new()
             .name(JOB_THREAD.into())
+            .stack_size(JOB_STACK)
             .spawn(move || {
                 let _ = tx.send((sent, run(job)));
             })
@@ -713,7 +719,10 @@ fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
         ..Default::default()
     };
     match hrefs {
-        Hrefs::Beside(dir) => options.resources_dir = dir.map(Path::to_path_buf),
+        Hrefs::Beside(dir) => {
+            options.resources_dir = dir.map(Path::to_path_buf);
+            options.image_href_resolver = shallow_images();
+        }
         Hrefs::Embedded => {
             // usvg reads any other href as a file path; refuse them all.
             options.image_href_resolver.resolve_string = Box::new(|_, _| None);
@@ -723,6 +732,9 @@ fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
     }
     let fallbacks = std::str::from_utf8(data).ok().map(css_fallbacks);
     let data = fallbacks.as_deref().map_or(data, str::as_bytes);
+    if too_deep(data) {
+        return Err("SVG: nested too deeply".into());
+    }
     let tree = resvg::usvg::Tree::from_data(data, &options).map_err(|e| format!("SVG: {e}"))?;
     let (w, h) = (tree.size().width(), tree.size().height());
     let most = (GIF_MAX_PIXELS as f32 / (w * h)).sqrt();
@@ -746,6 +758,106 @@ fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
         png::ColorType::Rgba,
         &pixels,
     )?)
+}
+
+/// The most levels an SVG may have, as [`svg_levels`] counts them.
+const SVG_MAX_LEVELS: usize = 4000;
+
+/// Whether `data` is an SVG that usvg, which follows elements and what they
+/// refer to by recursion, could run out of stack on.
+fn too_deep(data: &[u8]) -> bool {
+    use resvg::usvg::{decompress_svgz, roxmltree};
+    let unzipped = data.starts_with(b"\x1f\x8b").then(|| decompress_svgz(data));
+    let data = match &unzipped {
+        Some(Ok(unzipped)) => unzipped,
+        _ => data,
+    };
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    // What is not an SVG at all is left for usvg to say.
+    std::str::from_utf8(data)
+        .ok()
+        .and_then(|text| roxmltree::Document::parse_with_options(text, options).ok())
+        .is_some_and(|xml| svg_levels(&xml) > SVG_MAX_LEVELS)
+}
+
+/// At least as many levels as usvg goes down in `xml`: those of the document,
+/// and those of every element that others are drawn with, such as a clip path
+/// or a pattern, as each may be drawn with the next.
+fn svg_levels(xml: &resvg::usvg::roxmltree::Document) -> usize {
+    let mut levels = Levels {
+        ids: HashMap::new(),
+        known: HashMap::new(),
+    };
+    for node in xml.descendants() {
+        if let Some(id) = node.attribute("id") {
+            levels.ids.entry(id).or_insert(node);
+        }
+    }
+    let used = ["clipPath", "mask", "pattern", "marker", "filter"];
+    xml.descendants()
+        .filter(|n| used.contains(&n.tag_name().name()))
+        .chain([xml.root()])
+        .map(|n| levels.of(n, 0))
+        .fold(0, usize::saturating_add)
+}
+
+/// Counts the levels at and under an element of an SVG.
+struct Levels<'a, 'input> {
+    ids: HashMap<&'a str, SvgNode<'a, 'input>>,
+    known: HashMap<SvgNode<'a, 'input>, usize>,
+}
+
+type SvgNode<'a, 'input> = resvg::usvg::roxmltree::Node<'a, 'input>;
+
+impl<'a, 'input> Levels<'a, 'input> {
+    /// The levels of `node`, itself `depth` down, with those of an element
+    /// its `href` names, as a `use` draws that inside itself.
+    fn of(&mut self, node: SvgNode<'a, 'input>, depth: usize) -> usize {
+        if depth > SVG_MAX_LEVELS {
+            return SVG_MAX_LEVELS;
+        }
+        if let Some(&levels) = self.known.get(&node) {
+            return levels;
+        }
+        // Where an element leads back to itself, usvg gives up this far down.
+        let round = resvg::usvg::DEFAULT_MAX_DEPTH as usize;
+        self.known.insert(node, round);
+        let hrefs = node.attributes().filter(|a| a.name() == "href");
+        let named: Vec<_> = hrefs
+            .filter_map(|a| self.ids.get(a.value().trim().strip_prefix('#')?).copied())
+            .collect();
+        let under = node.children().filter(|n| n.is_element()).chain(named);
+        let most = under.map(|n| self.of(n, depth + 1)).max();
+        let levels = most.unwrap_or(0).saturating_add(1);
+        self.known.insert(node, levels);
+        levels
+    }
+}
+
+/// Reads the images in an SVG as usvg does, but leaves out an SVG that is
+/// [`too_deep`], and one more than one SVG down.
+fn shallow_images() -> resvg::usvg::ImageHrefResolver<'static> {
+    use resvg::usvg::ImageHrefResolver;
+    let data_url = ImageHrefResolver::default_data_resolver();
+    let file = ImageHrefResolver::default_string_resolver();
+    ImageHrefResolver {
+        resolve_data: Box::new(move |mime, data, options| {
+            let may_be_svg = ["image/svg+xml", "text/plain"].contains(&mime);
+            // usvg gives an SVG inside another no directory.
+            let inside = options.resources_dir.is_none();
+            if may_be_svg && (inside || too_deep(&data)) {
+                return None;
+            }
+            data_url(mime, data, options)
+        }),
+        resolve_string: Box::new(move |href, options| {
+            let data = std::fs::read(options.get_abs_path(Path::new(href))).ok()?;
+            (!too_deep(&data)).then(|| file(href, options))?
+        }),
+    }
 }
 
 /// A `data:` image inside an SVG from the web: a PNG, JPEG, GIF or WebP no
@@ -1550,6 +1662,91 @@ pub mod tests {
         if raster::sans_files().is_some() {
             assert!(pixels_rgba(&text.unwrap()).iter().any(|p| p[3] > 0));
         }
+    }
+
+    /// The SVG `body` drawn with the stack a job has.
+    fn draw_deep(body: String) -> Result<Png, String> {
+        let thread = std::thread::Builder::new().stack_size(JOB_STACK);
+        let draw = move || load_bytes("deep.svg", &svg_bytes(9, 9, &body));
+        thread.spawn(draw).unwrap().join().unwrap()
+    }
+
+    fn nested(tag: &str, n: usize) -> String {
+        format!(
+            "{}{}",
+            format!("<{tag}>").repeat(n),
+            format!("</{tag}>").repeat(n)
+        )
+    }
+
+    /// `n` elements of an SVG, each drawn with the next.
+    fn chain(tag: &str, property: &str, n: usize) -> String {
+        let link = |i: usize| {
+            format!(
+                "<{tag} id='i{i}' width='9' height='9'>\
+                 <path d='M0 0h9v9' {property}='url(#i{})'/></{tag}>",
+                i + 1
+            )
+        };
+        let links: String = (0..n).map(link).collect();
+        format!("{links}<path d='M0 0h9v9' {property}='url(#i0)'/>")
+    }
+
+    #[test]
+    fn a_deeply_nested_svg_is_drawn() {
+        draw_deep(nested("svg", 1000)).unwrap();
+        draw_deep(format!("<text>{}</text>", nested("tspan", 3000))).unwrap();
+        draw_deep(chain("clipPath", "clip-path", 1900)).unwrap();
+        draw_deep(chain("pattern", "fill", 1900)).unwrap();
+    }
+
+    #[test]
+    fn an_svg_nested_too_deeply_fails() {
+        for body in [
+            nested("svg", 5000),
+            format!("<text>{}</text>", nested("tspan", 50_000)),
+            chain("clipPath", "clip-path", 5000),
+            chain("pattern", "fill", 5000),
+        ] {
+            let error = draw_deep(body).unwrap_err();
+            assert_eq!(error, "SVG: nested too deeply");
+        }
+    }
+
+    #[test]
+    fn what_a_use_draws_counts_as_nested_in_it() {
+        let levels = |body: &str| {
+            let svg = String::from_utf8(svg_bytes(9, 9, body)).unwrap();
+            svg_levels(&resvg::usvg::roxmltree::Document::parse(&svg).unwrap())
+        };
+        let group = "<g id='a'><g><g/></g></g>";
+        // The document, the svg, and the three groups.
+        assert_eq!(levels(group), 5);
+        assert_eq!(levels(&format!("{group}<g><use href='#a'/></g>")), 7);
+        // Elements that name each other are counted as far as usvg goes.
+        let round = "<g id='a'><use href='#b'/></g><g id='b'><use href='#a'/></g>";
+        assert!(levels(round) > 1000);
+    }
+
+    #[test]
+    fn a_deep_svg_inside_another_is_left_out() {
+        let dir = TempDir::new("images-svg-in-svg");
+        let square = "<rect width='9' height='9' fill='red'/>";
+        let deep = format!("{square}{}", chain("clipPath", "clip-path", 5000));
+        std::fs::write(dir.join("square.svg"), svg_bytes(9, 9, square)).unwrap();
+        std::fs::write(dir.join("deep.svg"), svg_bytes(9, 9, &deep)).unwrap();
+        let image = |href: &str| format!("<image xlink:href=\"{href}\" width='9' height='9'/>");
+        let data_url = |body: &str| data_url("image/svg+xml", &svg_bytes(9, 9, body));
+        let drawn = |href: &str| {
+            std::fs::write(dir.join("a.svg"), svg_bytes(9, 9, &image(href))).unwrap();
+            pixels_rgba(&load(&dir.join("a.svg")).unwrap())[0][3] > 0
+        };
+        assert!(drawn("square.svg"));
+        assert!(!drawn("deep.svg"));
+        assert!(drawn(&data_url(square)));
+        assert!(!drawn(&data_url(&deep)));
+        // Nor one in an SVG in an SVG, as they could go on for ever.
+        assert!(!drawn(&data_url(&image(&data_url(square)))));
     }
 
     #[test]

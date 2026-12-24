@@ -29,14 +29,14 @@ const RED: &str = "<rect width='5' height='3' fill='red'/>";
 
 /// The process that draws an SVG, started as smd starts it.
 fn drawer() -> Child {
-    drawer_with(256 << 20)
+    drawer_with(256 << 20, 1)
 }
 
-/// [`drawer`] with `memory` bytes to use.
-fn drawer_with(memory: u64) -> Child {
+/// [`drawer`] with `memory` bytes to use, its sides divided by `shrink`.
+fn drawer_with(memory: u64, shrink: u8) -> Child {
     Command::new(SMD)
         .arg0("smd-svg")
-        .arg(memory.to_string())
+        .args([memory.to_string(), shrink.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -62,15 +62,16 @@ fn receive(child: &mut Child) -> (u8, Vec<u8>) {
     (head[0], bytes)
 }
 
+/// The start of the answer, which tells versions of smd whose arguments,
+/// frames and codes differ apart. It does not change with every release, as
+/// on macOS an smd still open after an upgrade starts the new one.
+const HELLO: &[u8] = b"smd-svg 1\n";
+
 fn hello(child: &mut Child) {
-    let mut line = vec![0; format!("smd-svg {}\n", env!("CARGO_PKG_VERSION")).len()];
-    child
-        .stdout
-        .as_mut()
-        .unwrap()
-        .read_exact(&mut line)
-        .unwrap();
-    assert!(line.starts_with(b"smd-svg "));
+    let mut line = [0; HELLO.len()];
+    let from = child.stdout.as_mut().unwrap();
+    from.read_exact(&mut line).unwrap();
+    assert_eq!(line, HELLO);
 }
 
 /// Wait for `child` to end, and give its exit code.
@@ -117,7 +118,7 @@ fn an_svg_is_drawn() {
 fn one_that_needs_more_memory_ends_with_a_code_of_its_own() {
     // 4 megapixels, so 16 MB before it is a PNG.
     let large = svg(1000, 1000, "");
-    let mut child = drawer_with(16 << 20);
+    let mut child = drawer_with(16 << 20, 1);
     hello(&mut child);
     send(&mut child, b'w', large.as_bytes());
     assert_eq!(ended(&mut child), Some(3));
@@ -125,6 +126,34 @@ fn one_that_needs_more_memory_ends_with_a_code_of_its_own() {
     hello(&mut child);
     send(&mut child, b'w', large.as_bytes());
     assert_eq!(receive(&mut child).0, b'p');
+}
+
+#[test]
+fn an_svg_can_be_drawn_with_a_quarter_of_the_pixels() {
+    let mut child = drawer_with(256 << 20, 2);
+    hello(&mut child);
+    let red = "<rect width='6' height='4' fill='red'/>";
+    send(&mut child, b'w', svg(6, 4, red).as_bytes());
+    let red = vec![[255, 0, 0, 255]; 6 * 4];
+    assert_eq!(pixels(&receive(&mut child).1), ((6, 4), red));
+}
+
+#[test]
+fn a_file_named_more_than_once_is_asked_for_once() {
+    let red = include_bytes!("fixtures/red-5x3.jpg");
+    let image = |name, x| format!("<image xlink:href='{name}' x='{x}' width='5' height='3'/>");
+    let body = image("a.jpg", 0) + &image("no.jpg", 0) + &image("a.jpg", 5) + &image("no.jpg", 5);
+    let mut child = drawer();
+    hello(&mut child);
+    send(&mut child, b'l', svg(10, 3, &body).as_bytes());
+    assert_eq!(receive(&mut child), (b'?', b"a.jpg".to_vec()));
+    send(&mut child, b'f', red);
+    assert_eq!(receive(&mut child), (b'?', b"no.jpg".to_vec()));
+    send(&mut child, b'n', b"");
+    let (tag, png) = receive(&mut child);
+    assert_eq!(tag, b'p');
+    // Both are drawn.
+    assert!(pixels(&png).1.iter().all(|p| p[3] == 255));
 }
 
 #[test]

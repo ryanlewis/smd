@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::images::{self, Job, Png};
-use crate::mermaid;
+use crate::{mermaid, svg};
 
 /// How long a fetch may take, redirects and all.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -65,7 +65,8 @@ pub fn job(url: String) -> Job {
 /// The image at `url`: from the file at `cache` if it was fetched within
 /// [`FRESH`] of `now`, else from `fetch`. What `fetch` gives is cached only
 /// if it is an image, so an error page is not kept. An older cached image is
-/// used when `fetch` fails or gives no image, as when offline.
+/// used when `fetch` fails or gives no image, as when offline. After an SVG
+/// that is given up on, nothing more is fetched or drawn.
 fn cached(
     url: &str,
     cache: Option<&Path>,
@@ -77,16 +78,18 @@ fn cached(
         && let Ok(meta) = std::fs::metadata(path)
         && let Ok(data) = std::fs::read(path)
     {
-        if meta.modified().is_ok_and(|at| fresh(at, now))
-            && let Ok(png) = images::decode_remote(data.clone())
-        {
-            return Ok(png);
+        if meta.modified().is_ok_and(|at| fresh(at, now)) {
+            match images::decode_remote(data.clone()) {
+                Err(e) if e != svg::GIVEN_UP => {}
+                drawn => return drawn,
+            }
         }
         stale = Some(data);
     }
     let fetched = fetch(url).and_then(|data| Ok((images::decode_remote(data.clone())?, data)));
     let (png, data) = match (fetched, stale) {
         (Ok(fetched), _) => fetched,
+        (Err(e), _) if e == svg::GIVEN_UP => return Err(e),
         (Err(e), Some(old)) => return images::decode_remote(old).map_err(|_| e),
         (Err(e), None) => return Err(e),
     };
@@ -362,6 +365,26 @@ mod tests {
         assert_eq!(first, Png::new(png(4, 2)));
         assert_eq!(later, first);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn nothing_more_is_tried_after_an_svg_that_is_given_up_on() {
+        let dir = scratch("limit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.img");
+        let limit = [b"<svg/>", svg::tests::LIMIT].concat();
+        let given_up = Err(svg::GIVEN_UP.to_string());
+        let now = SystemTime::now();
+        // One in the cache is not fetched again.
+        std::fs::write(&path, &limit).unwrap();
+        let cached = |now, fetched: &dyn Fn() -> Vec<u8>| {
+            super::cached("", Some(&path), now, |_| Ok(fetched()))
+        };
+        assert_eq!(cached(now, &|| panic!("fetched")), given_up);
+        // One just fetched is not followed by the old copy, nor kept.
+        std::fs::write(&path, png(4, 2)).unwrap();
+        assert_eq!(cached(now + FRESH * 2, &|| limit.clone()), given_up);
+        assert_eq!(std::fs::read(&path).unwrap(), png(4, 2));
     }
 
     #[test]

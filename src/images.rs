@@ -14,13 +14,14 @@
 //! named [`JOB_THREAD`] so a panic hook can tell its panics from the app's.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use resvg::usvg::fontdb::Database;
@@ -83,6 +84,16 @@ pub type Job = Box<dyn FnOnce() -> Result<Png, String> + Send>;
 
 /// The name of the threads jobs run on.
 pub const JOB_THREAD: &str = "smd-image";
+
+thread_local! {
+    /// On a thread running a job, gone once its image is no longer wanted.
+    static WANTED: RefCell<Option<Weak<()>>> = const { RefCell::new(None) };
+}
+
+/// False on a thread whose image has left the document.
+pub fn still_wanted() -> bool {
+    WANTED.with_borrow(|wanted| wanted.as_ref().is_none_or(|w| w.strong_count() > 0))
+}
 
 /// True on a thread running a job.
 pub fn in_job() -> bool {
@@ -199,6 +210,8 @@ struct Entry {
     placed: Option<(u16, u16)>,
     /// Whether a thread is making the image or looking at its file.
     busy: bool,
+    /// Tells its threads, by going away with it, that it is not wanted.
+    wanted: Arc<()>,
     /// The files to look at once that thread is done.
     next: Option<Vec<PathBuf>>,
 }
@@ -315,7 +328,8 @@ impl Images {
             return;
         }
         let id = new_id(&mut self.next_id);
-        let state = match self.start(key.clone(), id, || run(job).map(Some)) {
+        let wanted = Arc::new(());
+        let state = match self.start(key.clone(), id, &wanted, || run(job).map(Some)) {
             Ok(()) => State::Loading,
             Err(e) => State::Failed(e.to_string()),
         };
@@ -324,6 +338,7 @@ impl Images {
             Entry {
                 id,
                 busy: matches!(state, State::Loading),
+                wanted,
                 state,
                 placed: None,
                 next: None,
@@ -331,14 +346,17 @@ impl Images {
         );
     }
 
-    /// Do `work` on its own thread, for the entry `key` with this id.
-    fn start<F>(&self, key: Key, id: u32, work: F) -> io::Result<()>
+    /// Do `work` on its own thread, for the entry `key` with this id, which
+    /// is `wanted`.
+    fn start<F>(&self, key: Key, id: u32, wanted: &Arc<()>, work: F) -> io::Result<()>
     where
         F: FnOnce() -> Result<Option<Png>, String> + Send + 'static,
     {
         let tx = self.tx.clone();
+        let wanted = Arc::downgrade(wanted);
         let thread = std::thread::Builder::new().name(JOB_THREAD.into());
         thread.spawn(move || {
+            WANTED.set(Some(wanted));
             let _ = tx.send((key, id, work()));
         })?;
         Ok(())
@@ -375,8 +393,8 @@ impl Images {
             State::Ready { stamp, .. } => stamp,
             _ => None,
         };
-        let id = entry.id;
-        let started = self.start(key.clone(), id, move || changed(paths, shown));
+        let (id, wanted) = (entry.id, entry.wanted.clone());
+        let started = self.start(key.clone(), id, &wanted, move || changed(paths, shown));
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.busy = started.is_ok();
         }
@@ -656,7 +674,7 @@ fn whole(data: &[u8]) -> bool {
 
 /// The image in the first of `paths` that is there, unless it is the one
 /// `shown`, cannot be read or is still being written. Fails when none is
-/// there.
+/// there, or it is an SVG that is given up on.
 fn changed(paths: Vec<PathBuf>, shown: Option<Stamp>) -> Result<Option<Png>, String> {
     let path = there(&paths).to_path_buf();
     if shown.is_some() && stamp(&path) == shown {
@@ -665,6 +683,7 @@ fn changed(paths: Vec<PathBuf>, shown: Option<Stamp>) -> Result<Option<Png>, Str
     let file = path.clone();
     match run(Box::new(move || load(&file))) {
         Ok(png) => Ok(png.stamp.is_some().then_some(png)),
+        Err(e) if e == svg::GIVEN_UP => Err(e),
         Err(e) => match path.metadata() {
             Err(gone) if gone.kind() == io::ErrorKind::NotFound => Err(e),
             _ => Ok(None),
@@ -850,12 +869,12 @@ fn gif(data: &[u8]) -> Result<Png, String> {
 const SVG_SCALE: f32 = 2.0;
 
 /// Gives a file an SVG names, if it may draw it.
-pub type Files<'a> = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'a;
+pub type Files<'a> = dyn Fn(&str) -> Option<Arc<Vec<u8>>> + Send + Sync + 'a;
 
 /// The PNG of an SVG, drawn at [`SVG_SCALE`], or smaller to keep within
-/// [`MAX_PIXELS`]. The images it names come from `files`; with none, it may
+/// [`MAX_PIXELS`], and then divided by `shrink`. The images it names come from `files`; with none, it may
 /// use only those inside itself. Text is set in the fonts mermaid labels use.
-pub fn draw_svg(data: &[u8], files: Option<&Files>) -> Result<Vec<u8>, String> {
+pub fn draw_svg(data: &[u8], files: Option<&Files>, shrink: f32) -> Result<Vec<u8>, String> {
     let unzipped;
     let data = if data.starts_with(b"\x1f\x8b") {
         unzipped = resvg::usvg::decompress_svgz(data).map_err(|e| format!("SVG: {e}"))?;
@@ -872,7 +891,7 @@ pub fn draw_svg(data: &[u8], files: Option<&Files>) -> Result<Vec<u8>, String> {
     let resolver = &mut options.image_href_resolver;
     if let Some(files) = files {
         resolver.resolve_string = Box::new(move |href, options| {
-            let data = Arc::new(files(href)?);
+            let data = files(href)?;
             // `text/plain` is told by its bytes.
             let mime = if svg::is_svg(Path::new(href)) {
                 "image/svg+xml"
@@ -889,7 +908,7 @@ pub fn draw_svg(data: &[u8], files: Option<&Files>) -> Result<Vec<u8>, String> {
     let tree = resvg::usvg::Tree::from_str(&text, &options).map_err(|e| format!("SVG: {e}"))?;
     let (w, h) = (tree.size().width(), tree.size().height());
     let most = (MAX_PIXELS as f32 / (w * h)).sqrt();
-    let scale = SVG_SCALE.min(most);
+    let scale = SVG_SCALE.min(most) / shrink;
     // Rounded down, so a shrunk SVG stays within the limit.
     let (width, height) = ((w * scale) as u32, (h * scale) as u32);
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or("SVG has no size")?;
@@ -1812,6 +1831,22 @@ pub mod tests {
         };
         let links: String = (0..n).map(link).collect();
         format!("{links}<path d='M0 0h9v9' {property}='url(#i0)'/>")
+    }
+
+    #[test]
+    fn an_edit_that_takes_an_svg_past_a_limit_is_shown() {
+        let dir = TempDir::new("images-limit");
+        let path = dir.join("a.svg");
+        let shown = Some((None, 0));
+        let changed = || changed(vec![path.clone()], shown);
+        let whole = svg_bytes(4, 3, "");
+        std::fs::write(&path, &whole).unwrap();
+        assert!(matches!(changed(), Ok(Some(_))));
+        // Half written, so the old one stays.
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        assert_eq!(changed(), Ok(None));
+        std::fs::write(&path, [&whole, svg::tests::LIMIT].concat()).unwrap();
+        assert_eq!(changed(), Err(svg::GIVEN_UP.into()));
     }
 
     #[test]

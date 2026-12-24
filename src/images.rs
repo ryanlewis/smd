@@ -785,10 +785,10 @@ fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
 
 /// How many levels the SVG `text` has: those of the document, and those of
 /// each element that others are drawn with, such as a clip path or a pattern,
-/// as each may be drawn with the next. 0 when it cannot be read, which is left
-/// for usvg to say.
+/// as each may be drawn with the next. Of those that lead to no other, only
+/// the deepest counts. 0 when it cannot be read, which is left for usvg to say.
 fn svg_levels(text: &str) -> usize {
-    use resvg::usvg::roxmltree::{Document, ParsingOptions};
+    use resvg::usvg::roxmltree::{Document, Node, ParsingOptions};
     let options = ParsingOptions {
         allow_dtd: true,
         ..Default::default()
@@ -798,21 +798,42 @@ fn svg_levels(text: &str) -> usize {
     };
     let used = ["clipPath", "mask", "pattern", "marker", "filter"];
     let elements: Vec<_> = xml.descendants().filter(|n| n.is_element()).collect();
+    // A style sheet may give any element a link.
+    let sheet = elements.iter().any(|n| n.has_tag_name("style"));
+    let links = |n: &Node| {
+        let mut all = n.attributes();
+        sheet || all.any(|a| a.name() == "href" || a.value().contains("url("))
+    };
+    // The elements with a link, theirs or one they may inherit.
+    let mut linked = HashSet::new();
+    for node in &elements {
+        let parent = node.parent_element();
+        if links(node) || parent.is_some_and(|p| linked.contains(&p.id())) {
+            linked.insert(node.id());
+        }
+    }
     // The levels under each element, which comes before those inside it.
     let mut under = HashMap::new();
-    let mut levels = 0;
+    let (mut levels, mut deepest) = (0, 0);
     for node in elements.iter().rev() {
         let own = 1 + under.remove(&node.id()).unwrap_or(0);
         let parent = node.parent_element();
-        if parent.is_none() || used.contains(&node.tag_name().name()) {
+        let link = linked.contains(&node.id());
+        if parent.is_none() || (link && used.contains(&node.tag_name().name())) {
             levels += own;
+        } else if used.contains(&node.tag_name().name()) {
+            deepest = own.max(deepest);
         }
         if let Some(parent) = parent {
             let most = under.entry(parent.id()).or_insert(0);
             *most = own.max(*most);
+            // One with a link inside it leads there too.
+            if link {
+                linked.insert(parent.id());
+            }
         }
     }
-    levels
+    levels + deepest
 }
 
 /// A `data:` image inside an SVG from the web: a PNG, JPEG, GIF or WebP no
@@ -1680,8 +1701,37 @@ pub mod tests {
         assert_eq!(levels("<g><g/><g><g/></g></g><g/>"), 4);
         let mask = "<mask id='a'><g><path/></g></mask>";
         assert_eq!(levels(mask), 4 + 3);
-        assert_eq!(levels(&format!("<defs>{mask}{mask}</defs>")), 5 + 3 + 3);
+        // Two that lead to no other are never gone down together.
+        assert_eq!(levels(&format!("<defs>{mask}{mask}</defs>")), 5 + 3);
+        // The first leads to the second, and the second to nothing: by an
+        // attribute, a style, a link, a style sheet or what it inherits.
+        let first = [
+            "<mask id='a'><g mask='url(#b)'/></mask>",
+            "<mask id='a'><g style='mask: url(#b)'/></mask>",
+            "<mask id='a'><use href='#b'/></mask>",
+            "<g fill='url(#b)'><mask id='a'><g/></mask></g>",
+        ];
+        for first in first {
+            assert_eq!(
+                levels(&format!("<g>{first}</g>{mask}")),
+                levels(&format!("<g>{first}</g>")) + 3,
+                "{first}"
+            );
+        }
+        let sheet = "<style>g { mask: url(#b) }</style>";
+        assert_eq!(levels(&format!("{sheet}{mask}{mask}")), 4 + 3 + 3);
         assert_eq!(svg_levels("not an SVG"), 0);
+    }
+
+    #[test]
+    fn an_svg_with_many_flat_clip_paths_is_drawn() {
+        let clip = |i| {
+            format!(
+                "<clipPath id='c{i}'><path d='M0 0h9v9'/></clipPath>\
+                 <path d='M0 0h9v9' clip-path='url(#c{i})'/>"
+            )
+        };
+        draw_body(&(0..20_000).map(clip).collect::<String>()).unwrap();
     }
 
     #[test]

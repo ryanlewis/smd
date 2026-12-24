@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ratatui::backend::CrosstermBackend;
-use ratatui::buffer::{Cell, CellDiffOption};
+use ratatui::buffer::{Buffer, Cell, CellDiffOption};
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -30,7 +30,7 @@ use crate::help;
 use crate::highlight;
 use crate::images::{self, Images};
 use crate::kitty;
-use crate::render::{Layout, render_folds};
+use crate::render::{Layout, drawn_width, render_folds};
 use crate::search::{self, Search};
 use crate::theme;
 use crate::vault::{self, Target, Vault};
@@ -519,6 +519,7 @@ impl View {
         let visible = Text::from(lines[self.scroll..end].to_vec());
         frame.render_widget(Paragraph::new(visible), area);
         crate::heading::draw_sized(frame.buffer_mut(), area, self.scroll, &self.layout.sized);
+        clear_after_sound_marks(frame.buffer_mut());
         // The cells of a link or checkbox that are in view.
         let scroll = self.scroll;
         let cells = |spot: &[(usize, std::ops::Range<u16>)]| -> Vec<Rect> {
@@ -589,7 +590,7 @@ impl View {
         let room = row.width.saturating_sub(right_width);
         // The message wins on a pane too narrow for both.
         let left = self.prompt.as_ref().or(self.notice.as_ref());
-        let left_width = left.map_or(0, |l| l.width() as u16 + 1);
+        let left_width = left.map_or(0, |l| drawn_width(l) as u16 + 1);
         let (left_row, right_row) = if right_width <= row.width && left_width <= room {
             let right_row = Rect::new(row.x + room, row.y, row.width - room, 1);
             (Rect::new(row.x, row.y, room, 1), Some(right_row))
@@ -921,6 +922,28 @@ impl View {
                 .saturating_sub(self.height as usize / 3)
                 .max(down.min(row))
                 .min(self.max_scroll());
+        }
+    }
+}
+
+/// Have the cells after half-width katakana with a sound mark, such as ｶﾞ,
+/// redrawn when they change. ratatui counts the mark twice, so it takes the
+/// blank it leaves after one for part of the character and never sends it.
+fn clear_after_sound_marks(buf: &mut Buffer) {
+    for i in 0..buf.content.len() {
+        let cell = &mut buf.content[i];
+        let marked = cell.symbol().contains(['\u{ff9e}', '\u{ff9f}']);
+        if !marked || cell.diff_option != CellDiffOption::None {
+            continue;
+        }
+        let width = cell.symbol().width();
+        if let Some(width) = NonZeroU16::new(width as u16) {
+            cell.set_diff_option(CellDiffOption::ForcedWidth(width));
+        }
+        // Not sent, but unlike whatever is drawn there next, so the mark is
+        // cleared then.
+        for under in &mut buf.content[i + 1..i + width] {
+            under.set_symbol("\u{ff9e}");
         }
     }
 }
@@ -2906,6 +2929,34 @@ mod tests {
         under.set_diff_option(CellDiffOption::Skip);
         hyperlink(&mut under, 0, "https://e.com");
         assert_eq!(under.symbol(), " ");
+    }
+
+    #[test]
+    fn nothing_is_left_behind_by_a_sound_mark() {
+        let mut terminal = Terminal::new(TestBackend::new(8, 1)).unwrap();
+        let mut row = |md: &str| {
+            terminal.draw(|f| new_view(md).draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            let row: Vec<String> = buf.content.iter().map(|c| c.symbol().into()).collect();
+            row
+        };
+        row("abcdefgh\n");
+        // The mark is drawn over the "b", and "c" makes way for a blank.
+        assert_eq!(row("ｶﾞx\n"), ["ｶﾞ", "b", " ", "x", " ", " ", " ", " "]);
+        // The mark itself makes way too.
+        assert_eq!(row("a\n"), ["a", " ", " ", " ", " ", " ", " ", " "]);
+    }
+
+    #[test]
+    fn a_notice_is_measured_by_the_columns_it_is_drawn_in() {
+        let mut v = new_view("one\n");
+        // Five columns, with the page right after them if it is counted as
+        // three.
+        v.set_notice(Some("لالاx".into()));
+        let mut terminal = Terminal::new(TestBackend::new(15, 3)).unwrap();
+        terminal.draw(|f| v.draw(f)).unwrap();
+        let bottom = rows(terminal.backend().buffer()).pop().unwrap();
+        assert_eq!(bottom.trim_end(), "لالاx");
     }
 
     #[test]

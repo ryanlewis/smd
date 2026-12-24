@@ -839,9 +839,6 @@ pub mod tests {
         fn deep(n: u64) -> u64 {
             std::hint::black_box([n; 64])[0] + if n == 0 { 0 } else { deep(n + 1) }
         }
-        if case == "plain" {
-            std::hint::black_box(deep(1));
-        }
         end_quietly();
         if case == "descriptors" {
             // SAFETY: open is given a valid path, and fcntl only looks.
@@ -916,56 +913,5 @@ pub mod tests {
             matches!(signal, Some(libc::SIGXCPU | libc::SIGKILL)),
             "{signal:?}"
         );
-    }
-
-    /// Temporary: what a stack overflow leaves behind on macOS.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn look_at_a_stack_overflow() {
-        use std::fmt::Write as _;
-        let mut said = String::from("\nLOOK start\n");
-        let list = |said: &mut String, when: &str| {
-            let home = std::env::var("HOME").unwrap();
-            for dir in [
-                format!("{home}/Library/Logs/DiagnosticReports"),
-                "/Library/Logs/DiagnosticReports".into(),
-            ] {
-                let names: Vec<_> = std::fs::read_dir(&dir)
-                    .map(|d| {
-                        d.flatten()
-                            .map(|e| e.file_name().into_string().unwrap())
-                            .collect()
-                    })
-                    .unwrap_or_else(|e| vec![e.to_string()]);
-                let _ = writeln!(
-                    said,
-                    "LOOK {when}: {dir}: {} files, smd: {:?}",
-                    names.len(),
-                    names
-                        .iter()
-                        .filter(|n| n.contains("smd"))
-                        .collect::<Vec<_>>()
-                );
-            }
-        };
-        list(&mut said, "before");
-        for case in ["stack", "panic", "stack", "plain", "plain"] {
-            let started = Instant::now();
-            let out = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "svg::tests::limited", "--nocapture"])
-                .env(CASE, case)
-                .output()
-                .unwrap();
-            let _ = writeln!(
-                said,
-                "LOOK {case}: {:?} in {:?}, stderr {:?}",
-                out.status,
-                started.elapsed(),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            std::thread::sleep(Duration::from_secs(8));
-            list(&mut said, case);
-        }
-        io::stderr().write_all(said.as_bytes()).unwrap();
     }
 }

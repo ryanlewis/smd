@@ -495,7 +495,7 @@ pub fn parse_for(source: &str, theme: Option<Theme>) -> Document {
             builder.push_block(BlockKind::Frontmatter(block), span.clone());
             span.end
         }
-        None => 0,
+        None => bom(source),
     };
     let body = &source[start..];
     let moved = page_breaks(body, options);
@@ -541,10 +541,15 @@ pub fn parse_for(source: &str, theme: Option<Theme>) -> Document {
     builder.finish()
 }
 
+/// The length of the byte order mark `source` starts with, if it does.
+fn bom(source: &str) -> usize {
+    source.strip_prefix('\u{feff}').map_or(0, |_| 3)
+}
+
 /// The frontmatter block at the very start of `source`, after any byte
 /// order mark, and its span.
 fn frontmatter(source: &str) -> Option<(Frontmatter, Range<usize>)> {
-    let bom = if source.starts_with('\u{feff}') { 3 } else { 0 };
+    let bom = bom(source);
     let text = &source[bom..];
     if !text.starts_with("---") && !text.starts_with("+++") {
         return None;
@@ -632,7 +637,7 @@ fn value(after: &str, under: &[&str]) -> String {
         let flow = after.strip_prefix('[').and_then(|v| v.strip_suffix(']'));
         return match flow.and_then(flow_items) {
             Some(items) => list(items.into_iter()),
-            None => unquote(after).to_string(),
+            None => unquote(after),
         };
     }
     if after.is_empty() && under.iter().all(|l| is_item(l.trim())) {
@@ -644,7 +649,7 @@ fn value(after: &str, under: &[&str]) -> String {
         ">" | ">-" | ">+" => lines.join(" "),
         _ => {
             let words = std::iter::once(after).chain(lines.iter().map(|l| l.trim()));
-            unquote(&words.collect::<Vec<_>>().join(" ")).to_string()
+            unquote(&words.collect::<Vec<_>>().join(" "))
         }
     }
 }
@@ -705,14 +710,18 @@ fn dedent<'a>(lines: &[&'a str]) -> Vec<&'a str> {
     lines.iter().map(|l| l[common..].trim_end()).collect()
 }
 
-/// A scalar without the quotes around it.
-fn unquote(s: &str) -> &str {
-    for q in ['"', '\''] {
-        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
-            return &s[1..s.len() - 1];
-        }
+/// A scalar without the quotes around it, and with the quotes and
+/// backslashes escaped in them as they are meant.
+fn unquote(s: &str) -> String {
+    let inside = |q| s.strip_prefix(q)?.strip_suffix(q);
+    if let Some(s) = inside('\'') {
+        return s.replace("''", "'");
     }
-    s
+    if let Some(s) = inside('"') {
+        let parts: Vec<_> = s.split(r"\\").map(|p| p.replace(r#"\""#, "\"")).collect();
+        return parts.join(r"\");
+    }
+    s.to_string()
 }
 
 /// A property's value as inline text, with its wiki links, `[[name]]` or
@@ -1203,6 +1212,14 @@ fn paragraph_blocks(frame: &mut Frame, span: Range<usize>) -> Vec<Block> {
     }]
 }
 
+/// Whether `block` is a paragraph with nothing to show. A no-break space, or
+/// a space in code, is something.
+fn is_blank(block: &Block) -> bool {
+    let plain = InlineStyle::default();
+    let blank = |i: &Inline| matches!(i, Inline::Text { text, style } if *style == plain && text.trim_ascii().is_empty());
+    matches!(&block.kind, BlockKind::Paragraph(inlines) if inlines.iter().all(blank))
+}
+
 impl<'a> Builder<'a> {
     fn new(source: &'a str) -> Self {
         Builder {
@@ -1669,7 +1686,12 @@ impl<'a> Builder<'a> {
             }
             FrameKind::Paragraph(None) => {
                 let blocks = paragraph_blocks(&mut frame, span);
-                self.top().blocks.extend(blocks);
+                // Tags such as `<a name="x"></a>` alone draw nothing, so they
+                // take no room. In a quote or a list they hold its place.
+                let nested = self.stack.len() > 1;
+                if nested || !matches!(&blocks[..], [block] if is_blank(block)) {
+                    self.top().blocks.extend(blocks);
+                }
                 return;
             }
             FrameKind::Item { task, mark } => {
@@ -2290,7 +2312,7 @@ impl<'a> Builder<'a> {
     fn marks(&mut self, text: &str, range: Range<usize>, exact: bool) {
         let source = self.source;
         let before = |i: usize| match text[..i].chars().next_back() {
-            None if exact => source[..range.start].chars().next_back(),
+            None if exact => source[bom(source)..range.start].chars().next_back(),
             c => c,
         };
         let after = |i: usize| match text[i..].chars().next() {
@@ -4031,7 +4053,43 @@ heading 2 @17..26
         assert_eq!(props("---\ntitle: x # draft\n---\n"), one("title", "x"));
         assert_eq!(props("---\ntitle: \"a # b\"\n---\n"), one("title", "a # b"));
         assert_eq!(props("---\ntag: c#\n---\n"), one("tag", "c#"));
+        for (value, shown) in [
+            ("'it''s'", "it's"),
+            (r#""a \"b\"""#, r#"a "b""#),
+            (r#""C:\\""#, r"C:\"),
+            (r#""\\\"""#, r#"\""#),
+            ("['it''s', \"b\"]", "it's, b"),
+            // Each kind of quote has only its own escape.
+            (r"'a \\ b'", r"a \\ b"),
+            ("\"it''s\"", "it''s"),
+            ("it''s", "it''s"),
+            ("'", "'"),
+            ("''", ""),
+        ] {
+            assert_eq!(props(&format!("---\nk: {value}\n---\n")), one("k", shown));
+        }
         assert_eq!(props("---\n\"a: b\": c\n---\n"), one("a: b", "c"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_change_the_first_line() {
+        for md in [
+            "# Heading\n\n- [ ] task\n",
+            "- [x] task\n",
+            "| a |\n|---|\n",
+            "> quote\n",
+            "```\ncode\n```\n",
+            "#tag and ==this==\n",
+            "text <a name=\"x\"></a>[^1]\n\n[^1]: note\n",
+            "---\nnot: frontmatter\n",
+            "",
+        ] {
+            // Three blank lines move the text as far as the mark does.
+            let marked = parse(&format!("\u{feff}{md}"));
+            let moved = parse(&format!("\n\n\n{md}"));
+            assert_eq!(marked.blocks, moved.blocks, "{md:?}");
+            assert_eq!(marked.names, moved.names, "{md:?}");
+        }
     }
 
     #[test]

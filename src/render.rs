@@ -1496,6 +1496,8 @@ fn column(x: usize) -> u16 {
 mod tests {
     use super::*;
     use crate::doc::parse;
+    use crate::fuzz;
+    use crate::images::tests::{file_key, job, png, settle};
     use ratatui::{buffer::Buffer, layout::Rect};
 
     fn no_images() -> Images {
@@ -3493,5 +3495,156 @@ graph TD
                 "  e\u{301}xyz"
             ]
         );
+    }
+
+    /// The most columns that prefixes such as quote bars take in `blocks`.
+    fn deepest(blocks: &[Block]) -> usize {
+        let of = |kind: &BlockKind| match kind {
+            BlockKind::Quote(inner)
+            | BlockKind::Callout { blocks: inner, .. }
+            | BlockKind::Details { blocks: inner, .. } => 2 + deepest(inner),
+            BlockKind::List { start, items, .. } => {
+                let last = start.map_or(0, |s| s + items.len() as u64);
+                let inner = items.iter().map(|i| deepest(&i.blocks)).max();
+                6 + last.to_string().len() + inner.unwrap_or(0)
+            }
+            BlockKind::Definition { definitions, .. } => {
+                let inner = definitions.iter().map(|d| deepest(d)).max();
+                DEFINITION_INDENT + inner.unwrap_or(0)
+            }
+            BlockKind::Embed { doc, .. } => 3 + deepest(&doc.blocks),
+            _ => 2,
+        };
+        blocks.iter().map(|b| of(&b.kind)).max().unwrap_or(0)
+    }
+
+    /// Whether `line` is drawn as wide as it is measured, a piece at a time.
+    fn in_step(line: &Line) -> bool {
+        line.spans.iter().all(|span| {
+            let pieces: usize = clusters(&span.content).map(drawn_width).sum();
+            let shown = span.styled_graphemes(Style::new());
+            let shown: usize = shown.map(|g| usize::from(g.symbol.cell_width())).sum();
+            shown == pieces && !span.content.contains('\u{200d}')
+        })
+    }
+
+    /// Check what must hold for any layout: rows and columns that are there,
+    /// in order, no line wider than `width` where the text has room, and
+    /// links that are drawn where the layout says.
+    fn check(doc: &Document, layout: &Layout, width: u16) {
+        let rows = layout.lines.len();
+        let widths: Vec<usize> = layout.lines.iter().map(|l| spans_width(&l.spans)).collect();
+        let widest = clusters(&doc.source).map(drawn_width).max();
+        // The room a table drawn as cards needs, at the most.
+        let room = deepest(&doc.blocks) + 6 + 3 * widest.unwrap_or(0);
+        if usize::from(width) >= room {
+            for (line, &w) in layout.lines.iter().zip(&widths) {
+                // Not where an emoji carries on in another style.
+                let whole: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                if drawn_width(&whole) != w {
+                    continue;
+                }
+                assert!(w <= usize::from(width), "{w} columns in {width}: {line:?}");
+            }
+        }
+        for b in &layout.blocks {
+            assert!(b.rows.start <= b.rows.end && b.rows.end <= rows, "{b:?}");
+        }
+        assert!(layout.blocks.is_sorted_by_key(|b| b.rows.start));
+        assert!(layout.joins.is_sorted_by_key(|j| j.row));
+        assert!(layout.joins.iter().all(|j| j.row < rows));
+        let area = Rect::new(0, 0, width, 1);
+        for spot in &layout.links {
+            let seen = spot.cells.iter().any(|(_, cols)| !cols.is_empty());
+            assert!(seen, "{:?} has no cells", spot.link);
+            for (row, cols) in &spot.cells {
+                assert!(
+                    cols.start <= cols.end,
+                    "{:?} ends before it starts",
+                    spot.link
+                );
+                if !in_step(&layout.lines[*row]) {
+                    continue;
+                }
+                assert!(usize::from(cols.end) <= widths[*row], "a link off its line");
+                let mut buf = Buffer::empty(area);
+                buf.set_line(0, 0, &layout.lines[*row], width);
+                let mut x = 0;
+                while cols.end <= width && x < cols.end {
+                    let cell = &buf[(x, 0)];
+                    let lit = cell.modifier.contains(Modifier::UNDERLINED);
+                    assert!(lit || x < cols.start, "column {x} is not {:?}", spot.link);
+                    x += cell.symbol().cell_width().max(1);
+                }
+            }
+        }
+        let tasks = layout.tasks.iter().map(|t| &t.cell);
+        let folds = layout.folds.iter().map(|f| &f.cell);
+        for (row, cols) in tasks.chain(folds) {
+            assert!(*row < rows && cols.start < cols.end, "a stop off the page");
+        }
+    }
+
+    #[test]
+    fn fuzz_layout() {
+        let text = Images::text();
+        let mut drawn = no_images();
+        for (name, w, h) in [
+            ("a.png", 80, 40),
+            ("wide.png", 9000, 20),
+            ("tall.png", 3, 9000),
+        ] {
+            drawn.request(file_key(name), job(png(w, h)));
+        }
+        settle(&mut drawn);
+        fuzz::run(40, fuzz::markdown, |rng, source| {
+            let doc = parse(source);
+            let images = if rng.one_in(2) { &text } else { &drawn };
+            let panel = rng.one_in(2).then_some(Color::Black);
+            let any = 1 + rng.below(200) as u16;
+            for width in [1, 2, 7, 30, any] {
+                let out = layout(&doc, width, images, panel, None);
+                check(&doc, &out, width);
+                if width == any {
+                    let again = layout(&parse(source), width, images, panel, None);
+                    assert_eq!(out.lines, again.lines, "not the same again");
+                    assert_eq!(out.links, again.links, "not the same links again");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn fuzz_sized_headings() {
+        let heading = |rng: &mut fuzz::Rng| {
+            let text = fuzz::markdown(rng).replace(['\n', '\r'], " ");
+            text.chars().take(200).collect::<String>()
+        };
+        fuzz::run(200, heading, |rng, text| {
+            let doc = parse(&format!("# {text}\n"));
+            let first = doc.blocks.first().map(|b| &b.kind);
+            let Some(BlockKind::Heading { level, content }) = first else {
+                return;
+            };
+            let scale = 2 + rng.below(2) as u8;
+            let width = 1 + rng.below(100);
+            let bar = [Span::raw("> ")];
+            let mut out = Layout::default();
+            sized_heading(content, *level, scale, width, &bar, &bar, &mut out);
+            for line in &out.sized {
+                let mut end = 0;
+                for cell in &line.cells {
+                    assert!(cell.col >= end, "{:?} is drawn over", cell.text);
+                    end = cell.col + u16::from(scale) * u16::from(cell.width);
+                }
+            }
+            for (row, cols) in out.links.iter().flat_map(|l| &l.cells) {
+                assert!(cols.is_empty() || *row < out.lines.len());
+            }
+            let area = Rect::new(0, 0, width as u16, 5);
+            for scroll in 0..out.lines.len().min(4) {
+                heading::draw_sized(&mut Buffer::empty(area), area, scroll, &out.sized);
+            }
+        });
     }
 }

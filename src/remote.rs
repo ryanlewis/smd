@@ -214,6 +214,7 @@ impl Drop for Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz;
     use crate::images::tests::png;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -549,5 +550,23 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "{left:?}");
         assert_eq!(got, Png::new(png(4, 2)));
+    }
+
+    #[test]
+    fn fuzz_urls() {
+        let url = |rng: &mut fuzz::Rng| {
+            let mut url = rng.pick(fuzz::DESTS).to_string();
+            for _ in 0..rng.below(6) {
+                fuzz::damage(rng, &mut url);
+            }
+            url
+        };
+        fuzz::run(2000, url, |_, url| {
+            is_remote(url);
+            let sent = escaped(url);
+            let refused = |c: char| c.is_ascii_control() || matches!(c, ' ' | '<' | '>');
+            assert!(!sent.contains(refused), "{sent:?} would be refused");
+            assert_eq!(escaped(&sent), sent, "escaped twice");
+        });
     }
 }

@@ -739,6 +739,7 @@ fn padding(align: Alignment, extra: usize) -> (usize, usize) {
 mod tests {
     use super::*;
     use crate::doc::{self, BlockKind};
+    use crate::fuzz;
 
     impl Table {
         /// The table that `source` is.
@@ -1420,5 +1421,56 @@ mod tests {
         let lines = ["a\u{301}\u{301}\u{301}\u{301}⌚\u{fe0e}", "bc", "d"];
         let lines = lines.map(String::from).to_vec();
         assert_eq!(wrapped(cut, 2), (lines, 2));
+    }
+
+    #[test]
+    fn fuzz_tables() {
+        let table = |rng: &mut fuzz::Rng| {
+            let mut source = fuzz::table(rng);
+            if rng.one_in(3) {
+                fuzz::damage(rng, &mut source);
+            }
+            source
+        };
+        fuzz::run(80, table, |rng, source| {
+            let doc = doc::parse(source);
+            let table = doc.blocks.iter().find_map(|b| match &b.kind {
+                BlockKind::Table { aligns, rows } => Some(Table::new(aligns, rows)),
+                _ => None,
+            });
+            let Some(table) = table else {
+                return;
+            };
+            let widest = clusters(source).map(drawn_width).max();
+            for avail in [1, 2, 9, 1 + rng.below(100)] {
+                let drawn = table.lines(avail, |style, _| style);
+                let widths: Vec<usize> = drawn
+                    .lines
+                    .iter()
+                    .map(|l| {
+                        let whole: String = l.iter().map(|s| s.content.as_ref()).collect();
+                        let width = l.iter().map(|s| drawn_width(&s.content)).sum();
+                        // Not where an emoji carries on in another style.
+                        if drawn_width(&whole) == width {
+                            width
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                // Cards need a few columns for a header beside its value.
+                if avail >= 6 + 3 * widest.unwrap_or(0) {
+                    let most = widths.iter().max().copied().unwrap_or(0);
+                    assert!(most <= avail, "{most} columns wide in {avail}");
+                }
+                for (row, cols) in drawn.links.iter().flat_map(|l| &l.cells) {
+                    assert!(cols.start <= cols.end, "a link ends before it starts");
+                    assert!(
+                        widths[*row] == 0 || usize::from(cols.end) <= widths[*row],
+                        "a link off its line"
+                    );
+                }
+            }
+        });
     }
 }

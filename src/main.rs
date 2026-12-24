@@ -2,6 +2,8 @@ mod app;
 mod config;
 mod doc;
 mod embed;
+#[cfg(test)]
+mod fuzz;
 mod heading;
 mod help;
 mod highlight;

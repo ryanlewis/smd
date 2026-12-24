@@ -15,6 +15,10 @@ cargo test --locked --all-targets
 - A new dependency is pinned to an exact version (`=1.2.3`).
 - smd is tested in [Ghostty](https://ghostty.org). Say which terminal you tried a change in.
 
+## Fuzz tests
+
+The tests named `fuzz_*` run the parsers and what they draw on made-up inputs. `cargo test` tries a few fixed ones. To try new ones for five minutes a test, one test at a time, run `SMD_FUZZ_SECS=300 cargo test --profile fuzz fuzz_ -- --test-threads 1`. A failure prints the smallest input it found, for a test of its own, and the command that runs the same input again.
+
 ## Screenshot tests
 
 The `screenshots` workflow opens each note in `tests/screenshots` with smd in [kitty](https://sw.kovidgoyal.net/kitty/), on a headless X server, and compares a screenshot of the window with the matching PNG in `tests/screenshots/reference`. This catches changes to how headings, diagrams, maths, images, code and tables are drawn that the unit tests cannot see. kitty and the DejaVu fonts are pinned in `tests/screenshots/install.sh`, and the window size, font and colours in `tests/screenshots/kitty.conf`.

@@ -2199,10 +2199,12 @@ fn run_browser<W: Write>(
 mod tests {
     use super::*;
     use crate::doc::{BlockKind, parse};
+    use crate::fuzz;
     use crate::testdir::TempDir;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::cell::RefCell;
 
     impl View {
         /// Act on a key with the default keys. Returns true for quit.
@@ -5803,5 +5805,234 @@ mod tests {
                 libc::close(fd);
             }
         }
+    }
+
+    #[test]
+    fn fuzz_browsing() {
+        let files = [
+            ("main.md", ""),
+            (
+                "b.md",
+                "# Heading\n\nneedle [[main]] [m](main.md#needle)\n\n![[c]]\n",
+            ),
+            ("a b.md", "- [ ] needle\n- [x] b\n\n![[a b]]\n"),
+            (
+                "sub/c.md",
+                "> [!note]- needle\n> ![[b#Heading]]\n\n[[main#needle]]\n",
+            ),
+        ];
+        let (first, dir) = browser("fuzz", &files);
+        let path = first.path;
+        let vault = RefCell::new(Some(first.vault));
+        fuzz::run(40, fuzz::markdown, |rng, source| {
+            // Each of them, as ticking a task in one changes it.
+            for (name, text) in files {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+            std::fs::write(&path, source).unwrap();
+            let v = vault.take().unwrap_or_else(|| Vault::for_file(&path));
+            let doc = super::parse(&v, source, &path);
+            // Images arrive when they are ready, so not in the short run,
+            // which must do the same each time.
+            let images = if rng.one_in(8) && fuzz::long() {
+                Images::new((8, 16))
+            } else {
+                Images::text()
+            };
+            let view = View::new(doc, folder(&path), images);
+            let watcher = Watcher::new(path.clone());
+            let mut b = Browser::new(view, path.clone(), watcher, v, Config::default());
+            b.opener = |_| Ok(());
+            b.clipboard = Box::new(io::sink());
+            b.view.max_width = rng.one_in(3).then(|| 1 + rng.below(60) as u16);
+            let size = |rng: &mut fuzz::Rng| (1 + rng.below(70) as u16, 1 + rng.below(20) as u16);
+            let (w, h) = size(rng);
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for _ in 0..25 {
+                b.view.receive_images();
+                terminal.draw(|f| b.draw(f)).unwrap();
+                b.view.flush_images(&mut io::sink()).unwrap();
+                match rng.below(13) {
+                    0 => {
+                        let (w, h) = size(rng);
+                        terminal.backend_mut().resize(w, h);
+                    }
+                    1..4 => {
+                        let mouse = |kind, rng: &mut fuzz::Rng| MouseEvent {
+                            kind,
+                            column: rng.below(75) as u16,
+                            row: rng.below(22) as u16,
+                            modifiers: KeyModifiers::NONE,
+                        };
+                        let kind = match rng.below(4) {
+                            0 => MouseEventKind::ScrollDown,
+                            _ => MouseEventKind::Down(MouseButton::Left),
+                        };
+                        b.mouse(mouse(kind, rng));
+                    }
+                    4 => {
+                        b.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+                        for c in rng.pick(&[fuzz::NEEDLE, "a", "日", " "]).chars() {
+                            b.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                        }
+                        enter(
+                            &mut b,
+                            rng.pick(&[&KeyCode::Enter, &KeyCode::Esc]).to_owned(),
+                        );
+                    }
+                    5 => {
+                        let mut text = b.view.doc.source.clone();
+                        fuzz::damage(rng, &mut text);
+                        let change = Change::Changed(text);
+                        apply(&mut b.view, &b.path, &b.vault, change);
+                    }
+                    6 | 7 => enter(&mut b, KeyCode::Tab),
+                    8 => enter(&mut b, KeyCode::Enter),
+                    9 => {
+                        let to = [
+                            "#needle",
+                            "#a",
+                            "#fn:1",
+                            "#fnref:1",
+                            "b.md#Heading",
+                            "sub/c.md",
+                        ];
+                        b.follow(&rng.pick(&to).into());
+                    }
+                    _ => {
+                        let c = rng.pick(&["j", "G", "g", "x", "n", "N", "H", "L", "r", "?", "9"]);
+                        enter(&mut b, KeyCode::Char(c.chars().next().unwrap()));
+                    }
+                }
+                let v = &b.view;
+                assert!(v.scroll <= v.max_scroll(), "scrolled past the end");
+                assert!(v.selected.is_none_or(|s| v.has(s)), "a stop that is gone");
+                let matches = v.search.matches.len();
+                assert!(v.search.current.is_none_or(|i| i < matches), "a lost match");
+                assert!(b.history.len() <= HISTORY_LIMIT);
+            }
+            vault.replace(Some(b.vault));
+        });
+        drop(dir);
+    }
+
+    /// Everything smd writes while a note is on screen, with headings drawn
+    /// larger, holds no control character that came from the note.
+    #[test]
+    fn fuzz_terminal_output() {
+        use ratatui::backend::CrosstermBackend;
+        use ratatui::{TerminalOptions, Viewport};
+        #[derive(Clone, Default)]
+        struct Out(Rc<RefCell<Vec<u8>>>);
+        impl Write for Out {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        const BAD: &[&str] = &[
+            "\u{1b}TYPED",
+            "\u{1b}]TYPED",
+            "\u{1b}[31mTYPED",
+            "\u{9b}TYPED",
+            "\u{9d}TYPED",
+            "\u{7}TYPED",
+            "\0TYPED",
+            "\u{8}TYPED",
+            "\u{7f}TYPED",
+            "\u{90}TYPED",
+            "\u{85}TYPED",
+            "\tTYPED",
+            "\rTYPED",
+            "`\u{1b}TYPED`",
+            "&#27;TYPED",
+            "[a\u{1b}TYPED](b\u{1b}TYPED.md)",
+            "[a](https://x.y/\u{1b}TYPED\u{9c}TYPED)",
+            "[[\u{7}TYPED]]",
+            "![\u{1b}TYPED](a\u{1b}TYPED.png)",
+            "\n# \u{1b}TYPED\n",
+            "\n# `\u{9b}TYPED` a\u{7}TYPED\n",
+            "\n## [\u{1b}TYPED](x\u{1b}TYPED)\n",
+            "%1bTYPED",
+            "[z](%1bTYPED.md)",
+            "<a href='\u{1b}TYPED'>",
+            ":\u{1b}TYPED:",
+            "[^\u{1b}TYPED]",
+            "\u{1b}\u{301}TYPED",
+            "\u{200d}\u{1b}TYPED",
+            "\u{1b}\u{200d}TYPED",
+        ];
+        crate::heading::DRAWN_HERE.set(Some(crate::heading::Drawn::Sized));
+        let (first, dir) = browser("fuzz-out", &[("main.md", ""), ("b.md", "# Heading\n")]);
+        let path = first.path;
+        let make = |rng: &mut fuzz::Rng| {
+            let mut text = fuzz::markdown(rng);
+            for _ in 0..1 + rng.below(6) {
+                let at = text.floor_char_boundary(rng.below(text.len() + 1));
+                text.insert_str(at, rng.pick(BAD));
+            }
+            text
+        };
+        fuzz::run(40, make, |rng, source| {
+            std::fs::write(&path, source).unwrap();
+            let v = Vault::for_file(&path);
+            let doc = super::parse(&v, source, &path);
+            let view = View::new(doc, folder(&path), Images::text());
+            let config =
+                Config::from_str(if rng.one_in(2) { "mouse = false" } else { "" }).unwrap();
+            let mut b = Browser::new(view, path.clone(), Watcher::new(path.clone()), v, config);
+            let out = Out::default();
+            b.opener = |_| Err(io::Error::other("no"));
+            b.clipboard = Box::new(out.clone());
+            let area = Rect::new(0, 0, 45 + rng.below(120) as u16, 2 + rng.below(12) as u16);
+            let options = TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            };
+            let mut terminal =
+                Terminal::with_options(CrosstermBackend::new(out.clone()), options).unwrap();
+            for _ in 0..15 {
+                terminal.draw(|f| b.draw(f)).unwrap();
+                b.view.flush_images(&mut out.clone()).unwrap();
+                match rng.below(6) {
+                    0 => enter(&mut b, KeyCode::Tab),
+                    1 => enter(&mut b, KeyCode::Enter),
+                    2 => enter(
+                        &mut b,
+                        KeyCode::Char(rng.pick(&["G", "H", "n", " "]).chars().next().unwrap()),
+                    ),
+                    3 => {
+                        for c in "/typed".chars() {
+                            enter(&mut b, KeyCode::Char(c));
+                        }
+                        enter(&mut b, KeyCode::Enter);
+                    }
+                    _ => enter(&mut b, KeyCode::Char('j')),
+                }
+            }
+            let bytes = out.0.borrow().clone();
+            let text = String::from_utf8_lossy(&bytes);
+            let mut before = ' ';
+            let mut rest = text.chars().peekable();
+            while let Some(c) = rest.next() {
+                let ok = match c {
+                    '\u{1b}' => rest
+                        .peek()
+                        .is_some_and(|n| matches!(n, '[' | ']' | '\\' | '_')),
+                    c => !c.is_control(),
+                };
+                assert!(ok, "{c:?} reached the terminal after {before:?}");
+                before = c;
+            }
+            for (at, _) in text.match_indices("]TYPED") {
+                assert!(!text[..at].ends_with('\u{1b}'), "an OSC from the note");
+            }
+            for (at, _) in text.match_indices("[31mTYPED") {
+                assert!(!text[..at].ends_with('\u{1b}'), "a CSI from the note");
+            }
+        });
+        drop(dir);
     }
 }

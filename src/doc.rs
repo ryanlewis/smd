@@ -2582,6 +2582,7 @@ fn extend_span(span: &mut Option<Range<usize>>, range: Range<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz;
 
     fn text(t: &str) -> Inline {
         Inline::Text {
@@ -5096,5 +5097,80 @@ paragraph @51..57
             deep_texts(&parse(&md).blocks, 0, &mut out);
             assert_eq!(out[out.len() - want.len()..], want);
         }
+    }
+
+    /// Check that each block's span is in `source`, and each task's mark is
+    /// the byte between its brackets.
+    fn check_blocks(source: &str, blocks: &[Block]) {
+        for b in blocks {
+            assert!(source.get(b.span.clone()).is_some(), "a span cuts the text");
+            match &b.kind {
+                BlockKind::Quote(inner)
+                | BlockKind::Callout { blocks: inner, .. }
+                | BlockKind::Details { blocks: inner, .. } => check_blocks(source, inner),
+                BlockKind::List { items, .. } => {
+                    for item in items {
+                        if let (Some(done), Some(at)) = (item.task, item.mark) {
+                            let bytes = source.as_bytes();
+                            assert_eq!((bytes[at - 1], bytes[at + 1]), (b'[', b']'));
+                            assert_eq!(matches!(bytes[at], b'x' | b'X'), done, "a wrong mark");
+                        }
+                        check_blocks(source, &item.blocks);
+                    }
+                }
+                BlockKind::Definition { definitions, .. } => {
+                    definitions.iter().for_each(|d| check_blocks(source, d));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_parsing() {
+        fuzz::run(200, fuzz::markdown, |_, source| {
+            for theme in [None, Some(Theme::Dark), Some(Theme::Light)] {
+                let doc = parse_for(source, theme);
+                assert_eq!(doc.source, *source);
+                check_blocks(source, &doc.blocks);
+                for (_, at) in &doc.anchors {
+                    assert!(source.is_char_boundary(*at), "an anchor cuts a character");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn fuzz_frontmatter() {
+        let front = |rng: &mut fuzz::Rng| {
+            let mut source = fuzz::frontmatter(rng);
+            if rng.one_in(2) {
+                fuzz::damage(rng, &mut source);
+            }
+            source
+        };
+        fuzz::run(2000, front, |_, source| {
+            let Some((front, span)) = frontmatter(source) else {
+                return;
+            };
+            let (written, after) = source.split_at(span.end);
+            let after = after.trim_start_matches([' ', '\t']);
+            assert!(
+                after.is_empty() || after.starts_with(['\n', '\r']),
+                "stops before {after:?}"
+            );
+            let written = written.trim_end();
+            let marks = ["---", "+++", "..."];
+            assert!(
+                marks.iter().any(|m| written.ends_with(m)),
+                "ends {written:?}"
+            );
+            for (_, value) in front.properties.iter().flatten() {
+                value_inlines(value);
+            }
+            // Read as YAML whatever its marks are.
+            properties(source);
+            flow_items(source);
+        });
     }
 }

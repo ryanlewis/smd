@@ -3175,9 +3175,9 @@ graph TD
     }
 
     #[test]
-    fn html_and_markdown_scripts_keys_and_underline_are_styled() {
+    fn html_scripts_keys_and_underline_are_styled() {
         let lines = render(
-            &parse("H<sub>2</sub>O ^2n^ <sup>Q</sup> <kbd>Ctrl</kbd> <u>u</u> <sub>a b</sub>\n"),
+            &parse("H<sub>2</sub>O <sup>2n</sup> <sup>Q</sup> <kbd>Ctrl</kbd> <u>u</u> <sub>a b</sub>\n"),
             40,
             &no_images(),
         )

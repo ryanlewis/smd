@@ -31,6 +31,10 @@ pub fn syntax_set() -> &'static SyntaxSet {
 /// colours them wrongly: `console` and other sessions, where a quote mark in
 /// the output starts a string, and `assembly`, which is often not x86.
 /// PowerShell has no syntax near it.
+///
+/// The SQL syntax reads a backslash before a quote as an escape, as MySQL
+/// does, so in the other dialects a string that ends in a backslash runs on.
+/// A `sql` block does the same, and such strings are rare.
 const ALIASES: &[(&str, &[&str])] = &[
     ("Apache Conf", &["apache", "apacheconf"]),
     ("Batch File", &["batch", "dosbatch"]),

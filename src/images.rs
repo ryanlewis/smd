@@ -285,17 +285,20 @@ impl Images {
         self.next_id = id % kitty::MAX_ID + 1;
         let tx = self.tx.clone();
         let sent = key.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(JOB_THREAD.into())
             .spawn(move || {
                 let _ = tx.send((sent, run(job)));
-            })
-            .expect("failed to spawn thread");
+            });
+        let state = match thread {
+            Ok(_) => State::Loading,
+            Err(e) => State::Failed(e.to_string()),
+        };
         self.entries.insert(
             key,
             Entry {
                 id,
-                state: State::Loading,
+                state,
                 placed: None,
             },
         );
@@ -707,7 +710,7 @@ const SVG_SCALE: f32 = 2.0;
 /// An SVG, drawn at [`SVG_SCALE`], or smaller to keep within
 /// [`GIF_MAX_PIXELS`]. Images it names are found as `hrefs` says; text is
 /// set in the fonts mermaid labels use.
-fn draw_svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
+fn draw_svg(text: &str, hrefs: Hrefs) -> Result<Png, String> {
     let mut options = resvg::usvg::Options {
         fontdb: svg_fonts().clone(),
         ..Default::default()
@@ -721,9 +724,7 @@ fn draw_svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
                 Box::new(|mime, data, _| web_data(mime, data));
         }
     }
-    let fallbacks = std::str::from_utf8(data).ok().map(css_fallbacks);
-    let data = fallbacks.as_deref().map_or(data, str::as_bytes);
-    let tree = resvg::usvg::Tree::from_data(data, &options).map_err(|e| format!("SVG: {e}"))?;
+    let tree = resvg::usvg::Tree::from_str(text, &options).map_err(|e| format!("SVG: {e}"))?;
     let (w, h) = (tree.size().width(), tree.size().height());
     let most = (GIF_MAX_PIXELS as f32 / (w * h)).sqrt();
     let scale = SVG_SCALE.min(most);
@@ -766,31 +767,32 @@ fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
     } else {
         data
     };
-    if svg_levels(data) > SVG_MAX_LEVELS {
+    let text = std::str::from_utf8(data).map_err(|e| format!("SVG: {e}"))?;
+    let text = css_fallbacks(text);
+    if svg_levels(&text) > SVG_MAX_LEVELS {
         return Err("SVG: nested too deeply".into());
     }
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name(JOB_THREAD.into())
             .stack_size(SVG_STACK)
-            .spawn_scoped(scope, || draw_svg(data, hrefs))
+            .spawn_scoped(scope, || draw_svg(&text, hrefs))
             .map_err(|e| format!("SVG: {e}"))?
             .join()
             .unwrap_or_else(|panic| panic::resume_unwind(panic))
     })
 }
 
-/// How many levels the SVG `data` has: those of the document, and those of
+/// How many levels the SVG `text` has: those of the document, and those of
 /// each element that others are drawn with, such as a clip path or a pattern,
 /// as each may be drawn with the next. 0 when it cannot be read, which is left
 /// for usvg to say.
-fn svg_levels(data: &[u8]) -> usize {
+fn svg_levels(text: &str) -> usize {
     use resvg::usvg::roxmltree::{Document, ParsingOptions};
     let options = ParsingOptions {
         allow_dtd: true,
         ..Default::default()
     };
-    let text = std::str::from_utf8(data).unwrap_or("");
     let Ok(xml) = Document::parse_with_options(text, options) else {
         return 0;
     };
@@ -1663,14 +1665,23 @@ pub mod tests {
     }
 
     #[test]
+    fn levels_are_counted_in_the_text_that_is_drawn() {
+        // Not XML until the fallback is put in.
+        let deep = nested("tspan", 50_000);
+        let error = draw_body(&format!("<text>var(<,{deep})</text>")).unwrap_err();
+        assert_eq!(error, "SVG: nested too deeply");
+    }
+
+    #[test]
     fn levels_are_those_of_the_document_and_of_what_it_is_drawn_with() {
-        let levels = |body: &str| svg_levels(&svg_bytes(9, 9, body));
+        let svg = |body: &str| String::from_utf8(svg_bytes(9, 9, body)).unwrap();
+        let levels = |body: &str| svg_levels(&svg(body));
         assert_eq!(levels(""), 1);
         assert_eq!(levels("<g><g/><g><g/></g></g><g/>"), 4);
         let mask = "<mask id='a'><g><path/></g></mask>";
         assert_eq!(levels(mask), 4 + 3);
         assert_eq!(levels(&format!("<defs>{mask}{mask}</defs>")), 5 + 3 + 3);
-        assert_eq!(svg_levels(b"not an SVG"), 0);
+        assert_eq!(svg_levels("not an SVG"), 0);
     }
 
     #[test]

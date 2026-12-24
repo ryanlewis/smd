@@ -1012,9 +1012,14 @@ impl Units {
             // text at a no-break space.
             if breaks_at(c) && !inline.code {
                 self.space(style);
-            } else {
+            } else if !c.is_control() {
                 self.push(c, style);
+            } else if breaks_at(c) {
+                // A tab in code.
+                self.push(' ', style);
             }
+            // Any other control character is dropped, as a file could use one
+            // to send the terminal commands.
         }
     }
 
@@ -1727,6 +1732,54 @@ mod tests {
         let layout = sized("# *e*\u{301}x\n", 2, 40);
         let texts: Vec<String> = sized_texts(&layout).into_iter().map(|c| c.2).collect();
         assert_eq!(texts, ["e\u{301}", "x"]);
+    }
+
+    /// The bytes the terminal gets for `layout` in a view of `rows` rows.
+    fn sent(layout: &Layout, rows: u16) -> String {
+        use ratatui::backend::{Backend, CrosstermBackend};
+        use ratatui::widgets::{Paragraph, Widget};
+        let area = Rect::new(0, 0, 80, rows);
+        let mut buf = Buffer::empty(area);
+        Paragraph::new(layout.lines.clone()).render(area, &mut buf);
+        heading::draw_sized(&mut buf, area, 0, &layout.sized);
+        let mut bytes = Vec::new();
+        CrosstermBackend::new(&mut bytes)
+            .draw(Buffer::empty(area).diff(&buf).into_iter())
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn control_characters_in_a_sized_heading_never_reach_the_terminal() {
+        let clean = sized("# a]52;c;QUFBb [x](y.md)\n", 2, 80);
+        for (esc, bel) in [
+            ("&#27;", "&#7;"),
+            ("\x1b", "\x07"),
+            ("&#128;", "&#159;"),
+            ("\u{80}", "\u{9f}"),
+            ("&#x9d;", "&#x9c;"),
+            ("\u{9d}", "\u{9c}"),
+            ("\x7f", "&#127;"),
+            // In a style of its own.
+            ("*\x1b*", "**\u{9c}**"),
+        ] {
+            let layout = sized(&format!("# a{esc}]52;c;QUFB{bel}b [x](y.md)\n"), 2, 80);
+            // Cut by the bottom of the view, then whole: as if the control
+            // characters were not there, so the columns are right too.
+            for rows in [1, 2] {
+                assert_eq!(sent(&layout, rows), sent(&clean, rows), "{esc:?} {rows}");
+            }
+            assert_eq!(sized_texts(&layout), sized_texts(&clean), "{esc:?}");
+            assert_eq!(layout.links, clean.links, "{esc:?}");
+        }
+        // One joined to the character before it is dropped from the middle
+        // of a cell.
+        let layout = sized("# a\u{200D}\x1b]52;c;QUFB\n", 2, 80);
+        assert!(!sent(&layout, 1).contains("\x1b]"));
+        // A tab in code still separates the words.
+        let layout = sized("# `a\tb`\n", 2, 80);
+        let cells = [(2, 1, "a".into()), (4, 1, " ".into()), (6, 1, "b".into())];
+        assert_eq!(sized_texts(&layout), cells);
     }
 
     #[test]

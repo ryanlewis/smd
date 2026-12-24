@@ -2564,18 +2564,19 @@ mod tests {
     }
 
     #[test]
-    fn a_table_with_lam_alef_keeps_its_borders_in_line() {
-        let md =
-            format!("| a | b |\n|---|---|\n| {LAM_ALEF} {LAM_ALEF} | [x](x.md) |\n| c | d |\n");
-        let layout = render(&parse(&md), 40, &no_images());
-        let cells = drawn_cells(&layout, 40);
-        let borders = |row: &[String]| -> Vec<usize> {
-            (0..row.len()).filter(|&i| row[i] == "│").collect()
-        };
-        assert_eq!(borders(&cells[1]).len(), 3);
-        assert_eq!(borders(&cells[3]), borders(&cells[1]));
-        let (row, cols) = layout.links[0].cells[0].clone();
-        assert_eq!(cells[row][usize::from(cols.start)], "x");
+    fn a_table_keeps_its_borders_in_line_after_lam_alef_and_sound_marks() {
+        for text in [LAM_ALEF, "ｶﾞ"] {
+            let md = format!("| a | b |\n|---|---|\n| {text} {text} | [x](x.md) |\n| c | d |\n");
+            let layout = render(&parse(&md), 40, &no_images());
+            let cells = drawn_cells(&layout, 40);
+            let borders = |row: &[String]| -> Vec<usize> {
+                (0..row.len()).filter(|&i| row[i] == "│").collect()
+            };
+            assert_eq!(borders(&cells[1]).len(), 3);
+            assert_eq!(borders(&cells[3]), borders(&cells[1]), "{text}");
+            let (row, cols) = layout.links[0].cells[0].clone();
+            assert_eq!(cells[row][usize::from(cols.start)], "x", "{text}");
+        }
     }
 
     #[test]

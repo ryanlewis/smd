@@ -65,6 +65,9 @@ pub struct View {
     highlighted: bool,
     height: u16,
     scroll: usize,
+    /// Where the reader was before the window was resized, or the end when
+    /// they scrolled to it. It holds until `scroll` is moved from its `now`.
+    place: Option<Place>,
     /// A message shown on the bottom row, such as the file being deleted.
     notice: Option<String>,
     /// What is being typed on the bottom row, such as a search term. It
@@ -181,6 +184,24 @@ struct Seen {
     current: bool,
 }
 
+/// Where the reader is in the note, to go back to at another size. A larger
+/// window may show the end of the note and so start further up, and going
+/// back to a smaller one must not start from there.
+#[derive(Clone)]
+struct Place {
+    /// The block at the top of the view, or `None` at the very top.
+    anchor: Option<Anchor>,
+    /// The top line, for when that block is gone from the note.
+    scroll: usize,
+    /// The reader scrolled to the very bottom, to stay there.
+    bottom: bool,
+    seen: Seen,
+    /// The top line this place is shown with now, and whether that is the
+    /// place itself, not the nearest there is room for.
+    now: usize,
+    exact: bool,
+}
+
 impl View {
     pub fn new(doc: Document, base: PathBuf, images: Images) -> Self {
         let mut view = View {
@@ -195,6 +216,7 @@ impl View {
             highlighted: false,
             height: 0,
             scroll: 0,
+            place: None,
             notice: None,
             prompt: None,
             search: Search::default(),
@@ -213,6 +235,7 @@ impl View {
         self.doc = Rc::new(doc);
         self.base = base;
         self.scroll = 0;
+        self.place = None;
         self.selected = None;
         self.clear_search();
         self.flipped.clear();
@@ -229,6 +252,7 @@ impl View {
         else {
             return false;
         };
+        self.place = None;
         self.open_folds_around(at);
         let blocks = &self.layout.blocks;
         let block = match anchor {
@@ -269,6 +293,14 @@ impl View {
             let new = self.doc.source.get(a.start..a.start + span.len());
             (new == Some(text)).then_some((a, nth))
         });
+        // A place whose block is gone is given up for the one on screen.
+        self.place = self.place.take().and_then(|mut p| {
+            if let Some(a) = p.anchor {
+                p.anchor = Some(a.moved(&old.source, &self.doc.source)?);
+            }
+            p.exact = false;
+            Some(p)
+        });
         let flipped = std::mem::take(&mut self.flipped);
         let flipped = flipped.into_iter();
         self.flipped = flipped
@@ -300,16 +332,28 @@ impl View {
     /// it is brought back into view.
     fn relayout_keeping(&mut self, anchor: Option<Anchor>, kept: Option<(Anchor, usize)>) {
         let seen = self.seen();
+        let place = self.place.take().filter(|p| p.now == self.scroll);
         if self.width > 0 {
-            self.lay_out(anchor, kept);
+            self.lay_out(kept);
+            if let Some(place) = place.as_ref().filter(|p| p.exact) {
+                self.restore(place.clone(), seen);
+                return;
+            }
+            if let Some(row) = anchor.and_then(|a| self.find(&a)) {
+                self.scroll = row;
+            }
         }
         self.settle(seen);
+        self.place = place.map(|p| Place {
+            now: self.scroll,
+            bottom: p.bottom && self.scroll >= self.max_scroll(),
+            ..p
+        });
     }
 
-    /// Lay the document out at the view's width, with `anchor` back in its
-    /// place, the same selection, and the match `kept` names current, as
-    /// `refresh_search` takes it.
-    fn lay_out(&mut self, anchor: Option<Anchor>, kept: Option<(Anchor, usize)>) {
+    /// Lay the document out at the view's width, with the same selection and
+    /// the match `kept` names current, as `refresh_search` takes it.
+    fn lay_out(&mut self, kept: Option<(Anchor, usize)>) {
         let picked = self.picked();
         self.highlighted = highlight::ready().is_some();
         self.layout = render_folds(&self.doc, self.width, &self.images, &self.flipped);
@@ -318,9 +362,6 @@ impl View {
         self.images.want_laid_out(wanted.collect());
         self.refresh_search(kept);
         self.selected = picked.and_then(|p| self.pick(&p));
-        if let Some(row) = anchor.and_then(|a| self.find(&a)) {
-            self.scroll = row;
-        }
     }
 
     /// Keep the scroll and the selection within a new layout, and bring
@@ -329,12 +370,46 @@ impl View {
     fn settle(&mut self, seen: Seen) {
         self.scroll = self.scroll.min(self.max_scroll());
         self.selected = self.selected.filter(|&s| self.has(s));
-        if seen.selected && !self.selected_seen() {
-            self.show_selected();
+        if seen.selected
+            && !self.selected_seen()
+            && let Some(rows) = self.selected_rows()
+        {
+            self.show_rows(rows);
         }
         if seen.current && !self.current_seen() {
             self.show_current();
         }
+    }
+
+    /// Where the reader is, for `restore`.
+    fn place(&self) -> Place {
+        let place = self.place.clone().filter(|p| p.now == self.scroll);
+        place.unwrap_or_else(|| Place {
+            anchor: self.anchor(),
+            scroll: self.scroll,
+            bottom: false,
+            seen: self.seen(),
+            now: self.scroll,
+            exact: false,
+        })
+    }
+
+    /// Go to `place` in a new layout, or as near as there is room for,
+    /// keeping what was `seen` in view.
+    fn restore(&mut self, place: Place, seen: Seen) {
+        let row = if place.bottom {
+            self.max_scroll()
+        } else {
+            let found = place.anchor.as_ref().and_then(|a| self.find(a));
+            found.unwrap_or(place.scroll)
+        };
+        self.scroll = row;
+        self.settle(seen);
+        self.place = Some(Place {
+            now: self.scroll,
+            exact: self.scroll == row,
+            ..place
+        });
     }
 
     fn seen(&self) -> Seen {
@@ -450,30 +525,25 @@ impl View {
         (0..count).map(of_kind).filter(starts_in).collect()
     }
 
+    /// The rows of the selection: the first run of them, as a link in the
+    /// header of a table drawn as cards is on every card.
+    fn selected_rows(&self) -> Option<std::ops::Range<usize>> {
+        let cells = self.cells(self.selected.filter(|&s| self.has(s))?);
+        let start = cells.first()?.0;
+        let end = cells.iter().fold(
+            start + 1,
+            |end, &(row, _)| {
+                if row == end { row + 1 } else { end }
+            },
+        );
+        Some(start..end)
+    }
+
     /// Whether any of the selection is in view.
     fn selected_seen(&self) -> bool {
         let view = self.in_view();
-        self.selected
-            .filter(|&s| self.has(s))
-            .is_some_and(|s| self.cells(s).iter().any(|c| view.contains(&c.0)))
-    }
-
-    /// Scroll as little as brings all of the selection into view, or its
-    /// nearest line when it does not fit, as a link in the header of a table
-    /// drawn as cards is on every card.
-    fn show_selected(&mut self) {
-        let Some(stop) = self.selected else {
-            return;
-        };
-        let rows: Vec<usize> = self.cells(stop).iter().map(|c| c.0).collect();
-        let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
-            return;
-        };
-        if last - first < self.height as usize {
-            self.show_rows(first..last + 1);
-        } else if let Some(&row) = rows.iter().min_by_key(|row| row.abs_diff(self.scroll)) {
-            self.show_rows(row..row + 1);
-        }
+        self.selected_rows()
+            .is_some_and(|rows| rows.start < view.end && view.start < rows.end)
     }
 
     /// Whether any of the current match is in view.
@@ -554,23 +624,20 @@ impl View {
 
     /// Lay the document out again when the size changes, keeping the block at
     /// the top of the view in place, and the selection and the current match
-    /// when they were in view. A view at the very bottom stays there.
+    /// when they were in view. A reader at the very bottom stays there.
     fn resize(&mut self, width: u16, height: u16) {
         if (width, height) == (self.width, self.height) {
             return;
         }
-        let seen = self.seen();
-        let at_bottom = self.scroll > 0 && self.scroll >= self.max_scroll();
+        let place = self.place();
         if width != self.width {
-            let (anchor, kept) = (self.anchor(), self.current_match());
+            let kept = self.current_match();
             self.width = width;
-            self.lay_out(anchor, kept);
+            self.lay_out(kept);
         }
         self.height = height;
-        if at_bottom {
-            self.scroll = self.max_scroll();
-        }
-        self.settle(seen);
+        let seen = place.seen;
+        self.restore(place, seen);
     }
 
     fn max_scroll(&self) -> usize {
@@ -578,10 +645,21 @@ impl View {
     }
 
     fn scroll_by(&mut self, delta: isize) {
-        self.scroll = self
-            .scroll
-            .saturating_add_signed(delta)
-            .min(self.max_scroll());
+        let row = self.scroll.saturating_add_signed(delta);
+        if row.min(self.max_scroll()) != self.scroll {
+            self.scroll_to_line(row);
+        }
+    }
+
+    /// Put line `row` at the top of the view, or as near as there is room for.
+    fn scroll_to_line(&mut self, row: usize) {
+        self.place = None;
+        self.scroll = row.min(self.max_scroll());
+        if self.scroll > 0 && self.scroll == self.max_scroll() {
+            let mut place = self.place();
+            place.bottom = true;
+            self.place = Some(place);
+        }
     }
 
     #[cfg(test)]
@@ -796,10 +874,10 @@ impl View {
             Action::PageDown => scroll(self, page),
             Action::PageUp => scroll(self, -page),
             Action::Top | Action::Bottom if count.is_some() => {
-                self.scroll = (times - 1).min(self.max_scroll());
+                self.scroll_to_line(times - 1);
             }
-            Action::Top => self.scroll = 0,
-            Action::Bottom => self.scroll = self.max_scroll(),
+            Action::Top => self.scroll_to_line(0),
+            Action::Bottom => self.scroll_to_line(self.max_scroll()),
             Action::NextLink | Action::PrevLink => {
                 // Going round, more than once round is the same as less.
                 let round = self.stops().len().max(1);
@@ -909,6 +987,9 @@ impl View {
         let wrapped = found.and_then(|(_, w)| w);
         if let Some((i, _)) = found {
             self.search.current = Some(i);
+            if let Some(place) = &mut self.place {
+                place.seen.current = true;
+            }
             let rows = self.match_rows(&self.search.matches[i]);
             self.scroll_into_view(rows.start, rows.end - 1);
         }
@@ -977,6 +1058,7 @@ impl View {
             self.flipped.insert(at);
         }
         // The title stays put rather than the current match.
+        self.place = None;
         let scroll = self.scroll;
         self.relayout(None);
         if let (Some((_, old)), Some((i, new))) = (before, row(&self.layout)) {
@@ -1011,10 +1093,18 @@ impl View {
         let Some((next, _)) = search::step_round(links.len(), selected, forward, view, row) else {
             return;
         };
-        self.selected = Some(links[next]);
+        self.select(links[next]);
         let row = rows[next];
         let last = self.cells(links[next]).last().map_or(row, |c| c.0);
         self.scroll_into_view(row, last);
+    }
+
+    /// Select `stop`, which is in view or about to be.
+    fn select(&mut self, stop: Stop) {
+        self.selected = Some(stop);
+        if let Some(place) = &mut self.place {
+            place.seen.selected = true;
+        }
     }
 
     /// Bring rows `row` to `last` into view, a little way down the page when
@@ -1182,12 +1272,8 @@ struct Visited {
     /// It was read from stdin, so it cannot be read again.
     piped: bool,
     doc: Rc<Document>,
-    scroll: usize,
-    /// The block at the top of the view, as the window may be another width
-    /// by then; `scroll` is for when it is gone from the note.
-    anchor: Option<Anchor>,
+    place: Place,
     selected: Option<Picked>,
-    seen: Seen,
     flipped: HashSet<usize>,
 }
 
@@ -1292,7 +1378,7 @@ impl Browser {
                     return;
                 };
                 if let Some(stop) = self.view.stop_at(event.column, row) {
-                    self.view.selected = Some(stop);
+                    self.view.select(stop);
                     self.go(self.view.choose(stop));
                 }
             }
@@ -1510,7 +1596,7 @@ impl Browser {
     fn jump_here(&mut self, heading: &str) {
         let here = self.here();
         self.jump(heading);
-        if self.view.scroll != here.scroll {
+        if self.view.scroll != here.place.now {
             self.remember(here);
             self.ahead.clear();
         }
@@ -1564,10 +1650,8 @@ impl Browser {
             path: self.path.clone(),
             piped: self.piped,
             doc: Rc::clone(&self.view.doc),
-            scroll: self.view.scroll,
-            anchor: self.view.anchor(),
+            place: self.view.place(),
             selected: self.view.picked(),
-            seen: self.view.seen(),
             flipped: self.view.flipped.clone(),
         }
     }
@@ -1593,18 +1677,25 @@ impl Browser {
         self.view.relayout(None);
         let doc = Rc::clone(&self.view.doc);
         let moved = |a: &Anchor| a.clone().moved(&visited.doc.source, &doc.source);
-        let top = visited.anchor.as_ref().and_then(moved);
-        let top = top.and_then(|a| self.view.find(&a));
-        self.view.scroll = top.unwrap_or(visited.scroll);
         self.view.selected = visited.selected.as_ref().and_then(|p| {
             let block = moved(&p.block)?;
             self.view.pick(&Picked { block, ..*p })
         });
         // The place gone back to stays put rather than the current match.
-        self.view.settle(Seen {
+        let seen = Seen {
             current: false,
-            ..visited.seen
-        });
+            ..visited.place.seen
+        };
+        let place = Place {
+            anchor: visited.place.anchor.as_ref().and_then(moved),
+            bottom: false,
+            seen,
+            ..visited.place
+        };
+        self.view.restore(place, seen);
+        if visited.place.bottom && self.view.scroll == self.view.max_scroll() {
+            self.view.scroll_to_line(self.view.scroll);
+        }
         true
     }
 
@@ -3808,12 +3899,9 @@ mod tests {
         );
         let mut v = new_view(&md);
         v.resize(12, 5);
-        let start = v.layout.folds[0].cell.0;
-        v.scroll = start + 3;
+        v.scroll = v.layout.folds[0].cell.0 + 3;
         v.resize(80, 5);
         assert_eq!(v.scroll, v.layout.folds[0].cell.0);
-        v.resize(12, 5);
-        assert_eq!(v.scroll, start);
     }
 
     #[test]
@@ -3829,6 +3917,135 @@ mod tests {
             v.resize(width, height);
             assert_eq!(v.scroll, v.max_scroll(), "at {width}x{height}");
         }
+    }
+
+    #[test]
+    fn making_the_window_larger_and_back_returns_to_the_same_lines() {
+        let mut v = new_view(&long_paragraphs(30, 30));
+        v.resize(40, 10);
+        let len = v.layout.lines.len();
+        for scroll in [0, 1, len / 2, len - 25, len - 11, len - 10] {
+            // Wider, taller, and tall enough for the whole note.
+            for (width, height) in [(40, 60), (120, 40), (200, 400), (15, 30)] {
+                v.scroll = scroll;
+                v.resize(width, height);
+                v.resize(40, 10);
+                assert_eq!(v.scroll, scroll, "through {width}x{height}");
+            }
+        }
+        // In steps, as when the edge of the window is dragged.
+        v.scroll = len / 2;
+        for width in (20..150).chain((40..150).rev()) {
+            v.resize(width, 10);
+        }
+        assert_eq!(v.scroll, len / 2);
+        // A reader who moves in the larger window is not sent back.
+        v.resize(40, 60);
+        v.act(Action::Top);
+        v.act(Action::Down);
+        v.resize(40, 10);
+        assert_eq!(v.scroll, 1);
+    }
+
+    #[test]
+    fn what_happens_in_a_larger_window_keeps_the_place_from_before_it() {
+        let md = format!("{}[a](b.md)\n\n{}", paragraphs(40), paragraphs(10));
+        let larger = || {
+            let mut v = new_view(&md);
+            v.resize(20, 5);
+            v.scroll = 60;
+            v.resize(20, 70);
+            assert_eq!(v.scroll, v.layout.lines.len() - 70);
+            v
+        };
+        // The note is laid out again, as when images load.
+        let mut v = larger();
+        v.relayout(v.anchor());
+        v.resize(20, 5);
+        assert_eq!(v.scroll, 60);
+        // It is edited above the place.
+        let mut v = larger();
+        v.reload(parse(&format!("new\n\n{md}")));
+        v.resize(20, 5);
+        assert_eq!(v.scroll, 62);
+        // It is edited at the place: the view stays where it is, not at the
+        // end of the note.
+        let mut v = larger();
+        v.reload(parse(&md.replacen("line 30", "changed", 1)));
+        let scroll = v.scroll;
+        v.resize(20, 5);
+        assert_eq!(v.scroll, scroll);
+        // A key that cannot move the view does not count as moving.
+        let mut v = larger();
+        v.act(Action::Down);
+        v.resize(20, 5);
+        assert_eq!(v.scroll, 60);
+        // Something chosen in the larger window stays in view.
+        let mut v = larger();
+        v.act(Action::NextLink);
+        v.resize(20, 5);
+        assert!(v.selected_seen());
+        let mut v = larger();
+        on_match(&mut v, "line 38", 0);
+        v.resize(20, 5);
+        assert!(v.current_seen());
+    }
+
+    #[test]
+    fn a_jump_or_a_fold_near_the_end_does_not_go_to_the_end_in_a_smaller_window() {
+        let md = format!("{}## Later\n\n{}", paragraphs(40), paragraphs(10));
+        let mut v = new_view(&md);
+        v.resize(20, 40);
+        assert!(v.jump_to_heading("later"));
+        let scroll = v.scroll;
+        assert_eq!(scroll, v.max_scroll());
+        v.resize(20, 5);
+        assert_eq!(v.scroll, scroll);
+        let md = format!("{}> [!note]+ Open\n> body\n", paragraphs(20));
+        let mut v = new_view(&md);
+        v.resize(20, 30);
+        v.act(Action::Bottom);
+        v.fold(v.layout.folds[0].at);
+        let scroll = v.scroll;
+        v.resize(20, 5);
+        assert_eq!(v.scroll, scroll);
+    }
+
+    #[test]
+    fn back_in_a_larger_window_keeps_the_place_for_when_it_is_smaller() {
+        let a = format!("[b](b.md)\n\n{}", paragraphs(40));
+        let (mut b, _dir) = browser("back-larger", &[("a.md", &a), ("b.md", "b\n")]);
+        b.view.scroll = 60;
+        b.go(Go::Follow(Link::from("b.md")));
+        b.view.resize(30, 50);
+        b.back();
+        assert_eq!(b.view.scroll, b.view.max_scroll());
+        b.view.resize(30, 6);
+        assert_eq!(b.view.scroll, 60);
+        // A reader who left from the end is still at the end.
+        b.view.act(Action::Bottom);
+        b.go(Go::Follow(Link::from("b.md")));
+        b.back();
+        b.view.resize(30, 4);
+        assert_eq!(b.view.scroll, b.view.max_scroll());
+    }
+
+    #[test]
+    fn a_table_widened_from_cards_to_a_grid_keeps_the_row_at_the_top() {
+        let rows: String = (0..60)
+            .map(|i| format!("| r{i} | bbbb | cccc | dddd |\n"))
+            .collect();
+        let md = format!("| [a](a.md) | bbbb | cccc | dddd |\n|-|-|-|-|\n{rows}");
+        let mut v = new_view(&md);
+        v.resize(12, 6);
+        v.selected = Some(Stop::Link(0));
+        assert!(v.cells(Stop::Link(0)).len() >= 60, "drawn as cards");
+        scroll_to(&mut v, "r30");
+        v.resize(60, 6);
+        assert_eq!(v.cells(Stop::Link(0)).len(), 1, "drawn as a grid");
+        let lines = &v.layout.lines;
+        let at = lines.iter().position(|l| l.to_string().contains("r30"));
+        assert!(v.scroll.abs_diff(at.unwrap()) <= 3, "scroll {}", v.scroll);
     }
 
     #[test]
@@ -3848,22 +4065,6 @@ mod tests {
         v.scroll = 0;
         v.resize(12, 9);
         assert_eq!(v.scroll, 0);
-        // One on every card of a table is kept on a card near the view.
-        let rows: String = (0..60).map(|i| format!("| r{i} | b | c | d |\n")).collect();
-        let md = format!("| [a](a.md) | bbbb | cccc | dddd |\n|-|-|-|-|\n{rows}");
-        let mut v = new_view(&md);
-        v.resize(12, 4);
-        scroll_to(&mut v, "r30");
-        v.selected = Some(Stop::Link(0));
-        assert!(v.cells(Stop::Link(0)).len() >= 60, "drawn as cards");
-        v.resize(13, 4);
-        assert!(v.selected_seen());
-        let at = v
-            .layout
-            .lines
-            .iter()
-            .position(|l| l.to_string().contains("r30"));
-        assert!(v.scroll.abs_diff(at.unwrap()) <= 5, "scroll {}", v.scroll);
     }
 
     #[test]

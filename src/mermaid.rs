@@ -435,6 +435,7 @@ impl Fnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz;
     use crate::images::tests::png;
 
     /// Draw with `mmdc` as `program`, through the cache at `cache`.
@@ -823,5 +824,43 @@ mod tests {
         };
         let fonts = svg.evidence().native_font_diagnostics();
         assert!(fonts.is_some_and(|fonts| !fonts.selected_faces().is_empty()));
+    }
+
+    #[test]
+    fn fuzz_diagrams() {
+        if !fuzz::long() {
+            return;
+        }
+        const DIAGRAMS: &[&str] = &[
+            "flowchart TD\nA[a] --> B{b}\nsubgraph s\nB -->|yes| C((c))\nend\nstyle A fill:#f9f\n",
+            "sequenceDiagram\nparticipant A\nA->>+B: hi\nloop x\nB-->>-A: yo\nend\nNote over A,B: n\n",
+            "classDiagram\nclass A {\n+int x\n+f() int\n}\nA <|-- B : is\n",
+            "stateDiagram-v2\n[*] --> A\nstate A {\nB --> C\n}\nA --> [*]\n",
+            "erDiagram\nA ||--o{ B : has\nA {\nint id PK\n}\n",
+            "gantt\ndateFormat YYYY-MM-DD\nsection S\nA :a1, 2024-01-01, 3d\nB :after a1, 2d\n",
+            "pie title P\n\"a\" : 40\n\"b\" : 60\n",
+            "gitGraph\ncommit\nbranch d\ncheckout d\ncommit\ncheckout main\nmerge d\n",
+            "mindmap\nroot((r))\n  a\n    b\n  c\n",
+            "timeline\ntitle T\n2020 : a : b\n2021 : c\n",
+            "xychart-beta\nx-axis [a, b]\ny-axis \"y\" 0 --> 9\nbar [1, 2]\nline [3, 4]\n",
+            "quadrantChart\nx-axis L --> H\nA: [0.3, 0.6]\n",
+            "journey\ntitle J\nsection S\nA: 5: Me\n",
+            "sankey-beta\na,b,5\nb,c,3\n",
+        ];
+        let diagram = |rng: &mut fuzz::Rng| {
+            let mut source = rng.pick(DIAGRAMS).to_string();
+            for _ in 0..rng.below(6) {
+                fuzz::damage(rng, &mut source);
+            }
+            source
+        };
+        fuzz::run(0, diagram, |rng, source| {
+            let theme = if rng.one_in(2) {
+                Theme::Dark
+            } else {
+                Theme::Light
+            };
+            let _ = merman(source, theme);
+        });
     }
 }

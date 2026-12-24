@@ -64,6 +64,7 @@ fn png(source: &str, dark: bool) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz;
 
     #[test]
     fn fraction_sum_and_matrix_render() {
@@ -101,5 +102,59 @@ mod tests {
     #[test]
     fn the_ink_differs_by_background() {
         assert_ne!(png("x", true), png("x", false));
+    }
+
+    #[test]
+    fn fuzz_maths() {
+        if !fuzz::long() {
+            return;
+        }
+        const PARTS: &[&str] = &[
+            "{",
+            "}",
+            "^",
+            "_",
+            "x",
+            "\\frac",
+            "\\sqrt",
+            "[",
+            "]",
+            "\\left(",
+            "\\right)",
+            "\\left.",
+            "\\begin{matrix}",
+            "\\end{matrix}",
+            "\\begin{",
+            "&",
+            "\\\\",
+            "\\",
+            " ",
+            "日",
+            "\\text{a b}",
+            "\\sum",
+            "\\int",
+            "\\rule{1em}{99em}",
+            "\\hat",
+            "\\color{red}",
+            "\\over",
+            "$",
+            "%",
+            "#1",
+            "\\def",
+            "\\newcommand",
+            "'",
+            "\\limits",
+            "\\mathbb",
+            "\\hspace{-9em}",
+            "\\kern",
+            "1",
+            "99999999999",
+        ];
+        let maths = |rng: &mut fuzz::Rng| -> String {
+            (0..rng.below(25)).map(|_| rng.pick(PARTS)).collect()
+        };
+        fuzz::run(0, maths, |rng, source| {
+            let _ = render(source, rng.one_in(2));
+        });
     }
 }

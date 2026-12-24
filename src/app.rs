@@ -2198,10 +2198,12 @@ fn run_browser<W: Write>(
 mod tests {
     use super::*;
     use crate::doc::{BlockKind, parse};
+    use crate::fuzz;
     use crate::testdir::TempDir;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::cell::RefCell;
 
     impl View {
         /// Act on a key with the default keys. Returns true for quit.
@@ -5286,5 +5288,110 @@ mod tests {
                 libc::close(fd);
             }
         }
+    }
+
+    #[test]
+    fn fuzz_browsing() {
+        let files = [
+            ("main.md", ""),
+            (
+                "b.md",
+                "# Heading\n\nneedle [[main]] [m](main.md#needle)\n\n![[c]]\n",
+            ),
+            ("a b.md", "- [ ] needle\n- [x] b\n\n![[a b]]\n"),
+            (
+                "sub/c.md",
+                "> [!note]- needle\n> ![[b#Heading]]\n\n[[main#needle]]\n",
+            ),
+        ];
+        let (first, dir) = browser("fuzz", &files);
+        let path = first.path;
+        let vault = RefCell::new(Some(first.vault));
+        fuzz::run(60, fuzz::markdown, |rng, source| {
+            std::fs::write(&path, source).unwrap();
+            let v = vault.take().unwrap_or_else(|| Vault::for_file(&path));
+            let doc = super::parse(&v, source, &path);
+            // Images arrive when they are ready, so not in the short run,
+            // which must do the same each time.
+            let images = if fuzz::long() && rng.one_in(8) {
+                Images::new((8, 16))
+            } else {
+                Images::text()
+            };
+            let view = View::new(doc, folder(&path), images);
+            let watcher = Watcher::new(path.clone());
+            let mut b = Browser::new(view, path.clone(), watcher, v, Config::default());
+            b.opener = |_| Ok(());
+            b.clipboard = Box::new(io::sink());
+            b.view.max_width = rng.one_in(3).then(|| 1 + rng.below(60) as u16);
+            let size = |rng: &mut fuzz::Rng| (1 + rng.below(70) as u16, 1 + rng.below(20) as u16);
+            let (w, h) = size(rng);
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for _ in 0..25 {
+                b.view.receive_images();
+                terminal.draw(|f| b.draw(f)).unwrap();
+                b.view.flush_images(&mut io::sink()).unwrap();
+                match rng.below(13) {
+                    0 => {
+                        let (w, h) = size(rng);
+                        terminal.backend_mut().resize(w, h);
+                    }
+                    1..4 => {
+                        let mouse = |kind, rng: &mut fuzz::Rng| MouseEvent {
+                            kind,
+                            column: rng.below(75) as u16,
+                            row: rng.below(22) as u16,
+                            modifiers: KeyModifiers::NONE,
+                        };
+                        let kind = match rng.below(4) {
+                            0 => MouseEventKind::ScrollDown,
+                            _ => MouseEventKind::Down(MouseButton::Left),
+                        };
+                        b.mouse(mouse(kind, rng));
+                    }
+                    4 => {
+                        b.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+                        for c in rng.pick(&[fuzz::NEEDLE, "a", "日", " "]).chars() {
+                            b.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                        }
+                        enter(
+                            &mut b,
+                            rng.pick(&[&KeyCode::Enter, &KeyCode::Esc]).to_owned(),
+                        );
+                    }
+                    5 => {
+                        let mut text = b.view.doc.source.clone();
+                        fuzz::damage(rng, &mut text);
+                        let change = Change::Changed(text);
+                        apply(&mut b.view, &b.path, &b.vault, change);
+                    }
+                    6 | 7 => enter(&mut b, KeyCode::Tab),
+                    8 => enter(&mut b, KeyCode::Enter),
+                    9 => {
+                        let to = [
+                            "#needle",
+                            "#a",
+                            "#fn:1",
+                            "#fnref:1",
+                            "b.md#Heading",
+                            "sub/c.md",
+                        ];
+                        b.follow(&rng.pick(&to).into());
+                    }
+                    _ => {
+                        let c = rng.pick(&["j", "G", "g", "x", "n", "N", "H", "L", "r", "?", "9"]);
+                        enter(&mut b, KeyCode::Char(c.chars().next().unwrap()));
+                    }
+                }
+                let v = &b.view;
+                assert!(v.scroll <= v.max_scroll(), "scrolled past the end");
+                assert!(v.selected.is_none_or(|s| v.has(s)), "a stop that is gone");
+                let matches = v.search.matches.len();
+                assert!(v.search.current.is_none_or(|i| i < matches), "a lost match");
+                assert!(b.history.len() <= HISTORY_LIMIT);
+            }
+            vault.replace(Some(b.vault));
+        });
+        drop(dir);
     }
 }

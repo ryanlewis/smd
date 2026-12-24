@@ -185,6 +185,7 @@ fn tag(s: &str) -> Option<Tag<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz;
 
     fn tags(html: &str) -> Vec<String> {
         pieces(html)
@@ -259,5 +260,23 @@ mod tests {
             })
             .collect();
         assert_eq!(comments, ["<!-- c -->"]);
+    }
+
+    #[test]
+    fn fuzz_html() {
+        fuzz::run(2000, fuzz::html, |_, html| {
+            let found = pieces(html);
+            let written: String = found.iter().map(Piece::source).collect();
+            assert_eq!(written, *html, "the pieces are not the whole text");
+            for piece in &found {
+                if let Piece::Tag(tag) = piece {
+                    assert!(tag.raw.starts_with('<') && tag.raw.ends_with('>'));
+                    for name in ["src", "HREF", "open", "srcset", "nope"] {
+                        tag.attr(name);
+                    }
+                }
+            }
+            without_comments(found);
+        });
     }
 }

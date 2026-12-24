@@ -257,6 +257,7 @@ fn style(stack: &ScopeStack) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz;
 
     #[test]
     fn lines_keep_no_newline() {
@@ -353,5 +354,56 @@ mod tests {
         let lines = highlight(Some(syntax_set()), "json5", "{ a: 'it' }").unwrap();
         let string = ("it".to_string(), Style::new().fg(Color::Green));
         assert!(lines[0].contains(&string), "{lines:?}");
+    }
+
+    #[test]
+    fn fuzz_highlighting() {
+        const LANGS: &[&str] = &[
+            "rust",
+            "diff",
+            "patch",
+            "py",
+            "js",
+            "ts",
+            "tsx",
+            "html",
+            "json",
+            "sh",
+            "yaml",
+            "toml",
+            "md",
+            "c",
+            "cpp",
+            "go",
+            "java",
+            "rb",
+            "php",
+            "css",
+            "sql",
+            "xml",
+            "tex",
+            "make",
+            "pl",
+            "hs",
+            "lua",
+            "vim",
+            "dockerfile",
+            "nope",
+            "",
+        ];
+        // Loading them takes most of a second, so only a long run does.
+        let set = std::env::var_os("SMD_FUZZ_SECS").map(|_| syntax_set());
+        fuzz::run(300, fuzz::markdown, |rng, code| {
+            let lang = rng.pick(LANGS);
+            let lang = if set.is_none() { "diff" } else { lang };
+            let Some(lines) = highlight(set, lang, code) else {
+                return;
+            };
+            let text: Vec<String> = lines
+                .iter()
+                .map(|line| line.iter().map(|(text, _)| text.as_str()).collect())
+                .collect();
+            assert_eq!(text.join("\n"), code.trim_end_matches('\n'), "{lang} text");
+        });
     }
 }

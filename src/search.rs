@@ -358,8 +358,11 @@ fn heading_text(blocks: &[Block], span: &Range<usize>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::doc;
+    use crate::fuzz;
     use crate::images::Images;
     use crate::render::render;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
 
     fn found(md: &str, term: &str) -> Vec<Match> {
         let doc = doc::parse(md);
@@ -682,5 +685,40 @@ mod tests {
             assert_eq!(found(&md, emoji), vec![at(0, 0..2)], "{emoji}");
         }
         assert_eq!(found("👍🏽 cat\n", "👍"), vec![at(0, 0..2)]);
+    }
+
+    #[test]
+    fn fuzz_search() {
+        fuzz::run(200, fuzz::markdown, |rng, source| {
+            let doc = doc::parse(source);
+            let width = 1 + rng.below(120) as u16;
+            let layout = render(&doc, width, &Images::text());
+            let letters = ["a", " ", "e", "日", "\u{301}", "İ", "b a"];
+            for term in [fuzz::NEEDLE, rng.pick(&letters)] {
+                let found = find(term, &layout, &doc);
+                assert!(found.is_sorted_by_key(|m| m.row), "out of order");
+                for m in &found {
+                    assert_eq!(Some(m.row), m.cells.first().map(|c| c.0));
+                    assert!(m.rows().end <= layout.lines.len(), "past the end");
+                }
+                if term != fuzz::NEEDLE {
+                    continue;
+                }
+                for m in found {
+                    let mut drawn = String::new();
+                    for (row, cols) in m.cells {
+                        let mut buf = Buffer::empty(Rect::new(0, 0, width, 1));
+                        buf.set_line(0, 0, &layout.lines[row], width);
+                        let cells = cols.start..cols.end.min(width);
+                        drawn.extend(cells.map(|x| buf[(x, 0)].symbol().to_string()));
+                    }
+                    let off = usize::from(width) < 30;
+                    assert!(
+                        off || drawn.to_lowercase().contains(term),
+                        "marks {drawn:?}"
+                    );
+                }
+            }
+        });
     }
 }

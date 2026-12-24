@@ -494,6 +494,7 @@ fn expand_home(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz;
 
     /// The action after `action` in `Action::ALL`. A new action does not
     /// compile here until it has an arm, and the test below fails until it
@@ -860,5 +861,93 @@ mod tests {
         // Only a leading "~/" is the home folder.
         assert_eq!(expand_home("notes/~/a.md"), PathBuf::from("notes/~/a.md"));
         assert_eq!(expand_home("~notes"), PathBuf::from("~notes"));
+    }
+
+    #[test]
+    fn fuzz_config() {
+        const KEYS: &[&str] = &[
+            "j",
+            "G",
+            "enter",
+            "ctrl-c",
+            "ctrl-C",
+            "alt-left",
+            "shift-tab",
+            "f1",
+            "f12",
+            "f0",
+            "f999",
+            "space",
+            "ctrl-",
+            "alt-ctrl-",
+            "ctrl-alt-x",
+            "-",
+            "",
+            " ",
+            "日",
+            "👩\u{200d}👧",
+            "e\u{301}",
+            "pagedown",
+            "Esc",
+            "ctrl--",
+        ];
+        const LINES: &[&str] = &[
+            "home = \"~/a.md\"",
+            "home = \"~\"",
+            "web_links = \"open\"",
+            "web_links = 1",
+            "code_background = \"#20242a\"",
+            "code_background = \"#日本\"",
+            "code_background = \"#+12345\"",
+            "max_width = 0",
+            "max_width = 65535",
+            "max_width = 65536",
+            "align = \"left\"",
+            "headings = \"text\"",
+            "tasks = \"toggle\"",
+            "mouse = false",
+            "remote_images = false",
+            "mermaid = \"builtin\"",
+            "[keys]",
+            "[keys]",
+            "[[keys]]",
+            "x",
+            "# c",
+        ];
+        let config = |rng: &mut fuzz::Rng| {
+            let mut text = String::new();
+            for _ in 0..rng.below(5) {
+                text.push_str(rng.pick(LINES));
+                text.push('\n');
+            }
+            text.push_str("[keys]\n");
+            for _ in 0..rng.below(5) {
+                let action = Action::ALL[rng.below(Action::ALL.len())].name();
+                let names: Vec<String> = (0..rng.below(4))
+                    .map(|_| format!("\"{}\"", rng.pick(KEYS)))
+                    .collect();
+                text.push_str(&format!("{action} = [{}]\n", names.join(", ")));
+            }
+            if rng.one_in(3) {
+                fuzz::damage(rng, &mut text);
+            }
+            text
+        };
+        fuzz::run(1000, config, |_, text| {
+            for part in text.split(['"', '\n']) {
+                let _ = Key::parse(part);
+                parse_colour(part);
+            }
+            let Ok(config) = Config::from_str(text) else {
+                return;
+            };
+            for action in Action::ALL {
+                for name in config.key_names(action) {
+                    let key = Key::parse(name).expect("a key that was taken");
+                    assert_eq!(config.keys.get(&key), Some(&action), "{name}");
+                }
+            }
+            crate::doc::parse(&crate::help::page(&config));
+        });
     }
 }

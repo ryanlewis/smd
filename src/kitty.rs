@@ -496,6 +496,7 @@ fn parse_cell_reply(buf: &[u8]) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz;
     use unicode_width::UnicodeWidthStr;
 
     #[test]
@@ -1258,5 +1259,65 @@ mod tests {
         let pipe = Pipe::new(b"", true);
         set_errno(libc::EINTR);
         assert_eq!(read_chunk(pipe.read, REPLY_TIMEOUT), None);
+    }
+
+    #[test]
+    fn fuzz_replies() {
+        const PARTS: &[&[u8]] = &[
+            b"\x1b[?62;4c",
+            b"\x1b[?",
+            b"c",
+            b"\x1b_Gi=31;OK\x1b\\",
+            b"\x1b_G",
+            b"i=31",
+            b"i=32",
+            b";",
+            b",",
+            b"OK",
+            b"\x1b",
+            b"\\",
+            b"\x1b[6;34;17t",
+            b"\x1b[6;34;0t",
+            b"\x1b[6;0;17t",
+            b"\x1b[6;",
+            b"t",
+            b"65535",
+            b"65536",
+            b"0",
+            b"+1",
+            b"99999999999999999999",
+            b"\x1b[1;1R",
+            b"\x1b[1;3R",
+            b"\x1b[1;5R",
+            b"\x1b[1;4294967295R",
+            b"R",
+            b"\xff\xfe",
+            "日".as_bytes(),
+            b"\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\",
+            b"\x1b]11;rgba:",
+            b"rgb:",
+            b"/",
+            b"ffff",
+            b"+fff",
+            b"\x07",
+        ];
+        let reply = |rng: &mut fuzz::Rng| {
+            let parts: Vec<&[u8]> = (0..rng.below(12)).map(|_| rng.pick(PARTS)).collect();
+            let mut data = parts.concat();
+            fuzz::damage_bytes(rng, &mut data, 2);
+            data
+        };
+        fuzz::run(3000, reply, |_, data| {
+            has_da1_reply(data);
+            parse_graphics_reply(data);
+            parse_shm_reply(data);
+            parse_text_sizing_reply(data);
+            if let Some((w, h)) = parse_cell_reply(data) {
+                assert!(w > 0 && h > 0, "a cell with no size");
+            }
+            let theme = crate::theme::parse_background_reply(data);
+            let colour = crate::theme::parse_background_colour(data);
+            assert_eq!(theme.is_some(), colour.is_some());
+        });
     }
 }

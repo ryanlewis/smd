@@ -947,6 +947,8 @@ pub fn fit(px: (u32, u32), cell: (u16, u16), max_cols: u16) -> Option<(u16, u16)
 pub mod tests {
     use super::*;
     use crate::doc::parse;
+    use crate::fuzz;
+    use crate::raster::Bitmap;
     use crate::testdir::TempDir;
     use std::time::{Duration, Instant};
 
@@ -2034,5 +2036,97 @@ pub mod tests {
         });
         assert!(!images.flush(&mut out, &placements).unwrap());
         assert!(out.is_empty());
+    }
+
+    /// A small valid image of each kind smd reads, and an SVG with some of
+    /// the others inside it.
+    fn small_images() -> Vec<Vec<u8>> {
+        let gray = raster::encode(3, 2, png::ColorType::Grayscale, &[90; 6]).unwrap();
+        let rgba = raster::encode(4, 4, png::ColorType::Rgba, &[200; 64]).unwrap();
+        let mut frame = gif::Frame::from_palette_pixels(3, 2, [0, 1, 0, 1, 0, 1], RED_GREEN, None);
+        (frame.left, frame.top) = (2, 1);
+        let plain = gif_bytes(4, 4, &[frame.clone()]);
+        frame.interlaced = true;
+        frame.transparent = Some(1);
+        let interlaced = gif_bytes(4, 4, &[frame.clone(), frame]);
+        let jpeg = include_bytes!("../tests/fixtures/red-5x3.jpg").to_vec();
+        let svg = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg' \
+            xmlns:xlink='http://www.w3.org/1999/xlink' viewBox='0 0 20 10'>\
+            <style>.a{fill:var(--x, var(--y,red))}</style>\
+            <defs><linearGradient id='g'><stop offset='0' stop-color='red'/>\
+            <stop offset='1' stop-opacity='.5'/></linearGradient>\
+            <pattern id='p' width='2' height='2'><path d='M0 0l1 1'/></pattern>\
+            <filter id='f'><feGaussianBlur stdDeviation='2'/></filter>\
+            <clipPath id='c'><circle r='4'/></clipPath></defs>\
+            <g filter='url(#f)' clip-path='url(#c)' transform='rotate(9) scale(.5)'>\
+            <rect class='a' width='9' height='9' fill='url(#g)'/></g>\
+            <path d='M1 1C2 2 3 3 4 1a1 2 0 0 1 3 3z' stroke='url(#p)' stroke-dasharray='1 2'/>\
+            <text x='1' y='9' font-size='4'>a日<tspan dy='1'>b</tspan></text>";
+        let used = "<symbol id='s' viewBox='0 0 1 1'><use xlink:href='#s'/></symbol>\
+            <use xlink:href='#s'/><mask id='m'><rect mask='url(#m)'/></mask></svg>";
+        let nested = [
+            ("image/png", &rgba),
+            ("image/gif", &plain),
+            ("image/jpeg", &jpeg),
+        ];
+        let nested = nested.map(|(mime, data)| data_url(mime, data));
+        let nested = nested.map(|url| format!("<image width='4' height='4' href='{url}'/>"));
+        let svg = format!("{svg}{}{used}", nested.concat()).into_bytes();
+        vec![gray, rgba, plain, interlaced, jpeg, svg.clone(), svg]
+    }
+
+    #[test]
+    fn fuzz_images() {
+        let seeds = small_images();
+        let image = |rng: &mut fuzz::Rng| {
+            let mut data = seeds[rng.below(seeds.len())].clone();
+            fuzz::damage_bytes(rng, &mut data, 6);
+            if data.starts_with(b"GIF8") && data.len() > 10 && !rng.one_in(50) {
+                // Most screens are kept small, as a large one takes long.
+                (data[7], data[9]) = (0, 0);
+            }
+            data
+        };
+        fuzz::run(150, image, |rng, data| {
+            let png = decode_remote(data.clone());
+            let bitmap = png.as_ref().ok().and_then(|p| Bitmap::decode(&p.data));
+            if let (Ok(png), Some(bitmap)) = (&png, &bitmap) {
+                assert_eq!((png.width, png.height), (bitmap.width, bitmap.height));
+            }
+            // A PNG is shown as it came; the rest are made into one here.
+            if let Ok(png) = &png {
+                assert!(data.starts_with(b"\x89PNG") || bitmap.is_some());
+                let most = 1 + rng.below(100) as u16;
+                if let Some((cols, rows)) = fit((png.width, png.height), (8, 16), most) {
+                    assert!((1..=most).contains(&cols), "{cols} columns of {most}");
+                    assert!((1..=kitty::MAX_CELLS).contains(&rows), "{rows} rows");
+                }
+            }
+            if let (Ok(size), Ok(png)) = (jpeg_size(data), jpeg(data, 1_000_000)) {
+                assert_eq!(size, (png.width as usize, png.height as usize));
+            }
+            for mime in ["image/png", "image/gif", "image/webp", "image/jpeg"] {
+                web_data(mime, Arc::new(data.clone()));
+            }
+            if let Ok(text) = std::str::from_utf8(data) {
+                css_fallbacks(text);
+            }
+        });
+    }
+
+    #[test]
+    fn fuzz_css_and_paths() {
+        const PARTS: &[&str] = &[
+            "var(", "var(--x", ",", ")", "(", " ", "red", "日", "\u{3000}", "%", "%20", "%ff",
+            "%+1", "#", "?", "/",
+        ];
+        let text = |rng: &mut fuzz::Rng| -> String {
+            (0..rng.below(20)).map(|_| rng.pick(PARTS)).collect()
+        };
+        fuzz::run(2000, text, |_, text| {
+            assert!(css_fallbacks(text).len() <= text.len());
+            percent_decode(text);
+            assert!(candidates(text).next().is_some());
+        });
     }
 }

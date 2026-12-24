@@ -458,6 +458,7 @@ fn heading_matches(text: &str, wanted: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz;
 
     use crate::testdir::TempVault;
 
@@ -1169,5 +1170,64 @@ mod tests {
                 ("b.png".to_string(), false),
             ]
         );
+    }
+
+    #[test]
+    fn fuzz_links() {
+        let vault = TempVault::new(
+            "vault-fuzz",
+            &[
+                ("main.md", ""),
+                ("b.md", "# Heading\n"),
+                ("a b.md", ""),
+                ("sub/c.md", ""),
+                ("日本.md", ""),
+                ("a.png", ""),
+            ],
+        );
+        let from = vault.path("main.md");
+        let v = Vault::for_file(&from);
+        const PARTS: &[&str] = &[
+            "%",
+            "%2",
+            "%20",
+            "%ff",
+            "%e6%97%a5",
+            "%+1",
+            "日",
+            "/",
+            "..",
+            "#",
+            "^",
+            "#^id",
+            " ",
+            ".",
+            "md",
+            "b",
+            "sub/c",
+            "a.png",
+            "://",
+            "mailto:",
+            "?",
+            "\\",
+            "İ",
+        ];
+        let dest = |rng: &mut fuzz::Rng| {
+            let start = rng.pick(fuzz::DESTS).to_string();
+            (0..rng.below(6)).fold(start, |dest, _| dest + rng.pick(PARTS))
+        };
+        fuzz::run(1000, dest, |_, dest| {
+            let decoded = percent_decode(dest);
+            assert!(decoded.len() <= dest.len(), "decoding made it longer");
+            for wiki in [false, true] {
+                let dest = dest.clone();
+                let target = v.follow(&Link { dest, wiki }, &from);
+                if let Target::Note { path, .. } | Target::Other(path) = target {
+                    assert!(path.is_file(), "leads to {path:?}, which is not there");
+                }
+            }
+            heading_matches(dest, &decoded);
+            is_image(dest);
+        });
     }
 }

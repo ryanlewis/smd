@@ -3195,6 +3195,13 @@ graph TD
     }
 
     #[test]
+    fn an_escaped_pipe_in_html_in_a_table_cell_is_a_pipe() {
+        let md = "| <a href=\"u?q=a\\|b\">l</a> <img src=\"i.png\" alt=\"a \\| b\"> <x y=\"\\|\"> |\n|---|\n";
+        assert_eq!(plain(md, 60)[1], "│ l [image: a | b] <x y=\"|\"> │");
+        assert_eq!(spots(md, 60), [("u?q=a|b".to_string(), vec![(1, 2..3)])]);
+    }
+
+    #[test]
     fn a_comment_in_a_table_cell_is_hidden() {
         assert_eq!(
             plain(

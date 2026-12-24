@@ -1720,7 +1720,13 @@ impl<'a> Builder<'a> {
     /// an image and formatting tags and `<a>` style the text. Any other tag
     /// stays as text.
     fn inline_html(&mut self, html: &str, range: Range<usize>) {
-        for piece in html::pieces(html) {
+        // The parser leaves the escape before a cell's `|` only in HTML.
+        let html = if self.in_cell {
+            Cow::Owned(html.replace("\\|", "|"))
+        } else {
+            Cow::Borrowed(html)
+        };
+        for piece in html::pieces(&html) {
             match piece {
                 Piece::Text(text) => self.text(text, self.style(), range.clone()),
                 // A cell keeps its spaces, so only one is left around it.

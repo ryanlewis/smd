@@ -128,7 +128,8 @@ pub struct SizedLine {
 }
 
 /// A character of a heading drawn larger: its column in the layout, the
-/// columns it takes at the size of text, and the character.
+/// columns it takes at the size of text, and the character. The text goes to
+/// the terminal as it is, so it must hold no control characters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizedCell {
     pub col: u16,

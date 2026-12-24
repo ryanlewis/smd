@@ -10,8 +10,8 @@ use syntect::parsing::SyntaxSet;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::doc::{
-    self, Block, BlockKind, Callout, CalloutKind, Document, FigureKind, Frontmatter, Inline,
-    InlineStyle, Link, ListItem,
+    self, Block, BlockKind, Callout, CalloutKind, Document, Frontmatter, Inline, InlineStyle, Link,
+    ListItem,
 };
 use crate::heading;
 use crate::highlight::{self, Segments};
@@ -95,6 +95,8 @@ pub struct BlockRows {
     pub rows: Range<usize>,
     /// The image drawn on those lines, when the block is drawn as one.
     pub image: Option<Placement>,
+    /// The text of a heading, to search it when it is drawn as an image.
+    pub heading: Option<String>,
 }
 
 impl Layout {
@@ -225,10 +227,18 @@ fn block(
 ) {
     let index = ctx.layout.blocks.len();
     let start = ctx.layout.lines.len();
+    let heading = match &block.kind {
+        BlockKind::Heading { content, .. } => Some(content.iter().map(|i| match i {
+            Inline::Text { text, .. } => text.as_str(),
+            Inline::Break => " ",
+        })),
+        _ => None,
+    };
     ctx.layout.blocks.push(BlockRows {
         span: ctx.embedded.clone().unwrap_or_else(|| block.span.clone()),
         rows: start..start,
         image: None,
+        heading: heading.map(Iterator::collect),
     });
     let image = placement(block, width, first, rest, ctx);
     match image {
@@ -323,14 +333,8 @@ fn contents(
                 None => code_indented(code, colours, width, first, rest, layout),
             }
         }
-        BlockKind::Figure {
-            kind: FigureKind::Table,
-            source,
-        } => {
-            let table = Table::parse(source);
-            if table.is_empty() {
-                return preformatted(source, Style::default(), width, first, rest, layout);
-            }
+        BlockKind::Table { aligns, rows } => {
+            let table = Table::new(aligns, rows);
             let links = self::table(&table, width, first, rest, &mut layout.lines);
             layout.links.extend(links);
         }
@@ -377,6 +381,7 @@ fn contents(
             summary,
             open,
             blocks: inner,
+            ..
         } => {
             let at = block.span.start;
             let style = Style::default();
@@ -930,6 +935,10 @@ fn inline_style(base: Style, style: &InlineStyle) -> Style {
     if style.kbd {
         s = s.add_modifier(Modifier::REVERSED);
     }
+    // Text with no raised or lowered form.
+    if style.superscript || style.subscript {
+        s = s.add_modifier(Modifier::DIM);
+    }
     if style.code {
         s = s.fg(Color::Yellow);
     }
@@ -992,30 +1001,22 @@ struct Units {
 
 impl Units {
     fn text(&mut self, text: &str, inline: &InlineStyle, base: Style) {
-        let mut style = inline_style(base, inline);
         self.open = self.link(inline.link.as_ref());
-        let raised = match (inline.superscript, inline.subscript) {
-            (true, _) => Some(script(text, SUPERSCRIPT)),
-            (_, true) => Some(script(text, SUBSCRIPT)),
-            _ => None,
-        };
-        let text = match raised {
-            Some(Some(raised)) => raised,
-            // Not every character has a raised or lowered form.
-            Some(None) => {
-                style = style.add_modifier(Modifier::DIM);
-                text.to_string()
-            }
-            None => text.to_string(),
-        };
+        let (text, inline) = scripted(text, inline);
+        let style = inline_style(base, &inline);
         for c in text.chars() {
             // Code keeps its spaces and is not broken at them, and nor is
             // text at a no-break space.
             if breaks_at(c) && !inline.code {
                 self.space(style);
-            } else {
+            } else if !c.is_control() {
                 self.push(c, style);
+            } else if breaks_at(c) {
+                // A tab in code.
+                self.push(' ', style);
             }
+            // Any other control character is dropped, as a file could use one
+            // to send the terminal commands.
         }
     }
 
@@ -1106,6 +1107,23 @@ const SUBSCRIPT: (&str, &str) = (
     "0123456789+-=()aehijklmnoprstuvx",
     "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ",
 );
+
+/// `text` in its raised or lowered form and no longer styled as such, when
+/// `style` is superscript or subscript and every character has one.
+/// Otherwise it is as it was, and [`inline_style`] dims it.
+pub(crate) fn scripted(text: &str, style: &InlineStyle) -> (String, InlineStyle) {
+    let raised = match (style.superscript, style.subscript) {
+        (true, _) => script(text, SUPERSCRIPT),
+        (_, true) => script(text, SUBSCRIPT),
+        _ => None,
+    };
+    let mut style = style.clone();
+    if raised.is_some() {
+        style.superscript = false;
+        style.subscript = false;
+    }
+    (raised.unwrap_or_else(|| text.to_string()), style)
+}
 
 /// `text` in the forms in `table`, if every character but a space has one.
 fn script(text: &str, (from, to): (&str, &str)) -> Option<String> {
@@ -1206,15 +1224,14 @@ fn code_panel(
 /// which is moved on past it.
 fn expand_tabs(text: &str, col: &mut usize) -> String {
     let mut out = String::new();
-    for c in text.chars() {
-        if c == '\t' {
+    for (i, part) in text.split('\t').enumerate() {
+        if i > 0 {
             let n = TAB_WIDTH - *col % TAB_WIDTH;
             out.extend(std::iter::repeat_n(' ', n));
             *col += n;
-        } else {
-            out.push(c);
-            *col += c.width().unwrap_or(0);
         }
+        out.push_str(part);
+        *col += drawn_width(part);
     }
     out
 }
@@ -1431,9 +1448,9 @@ pub(crate) fn clusters(s: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The columns `s` is drawn in, a cluster at a time. Measured as a whole it
-/// can be fewer: lam and alef count as the one letter a font joins them into,
-/// but each takes a cell.
+/// The columns `s` is drawn in, a cluster at a time, as ratatui places it.
+/// Measured as a whole it can be fewer: lam and alef count as the one letter a
+/// font joins them into, but each takes a cell.
 pub(crate) fn drawn_width(s: &str) -> usize {
     if s.is_ascii() {
         return s.width();
@@ -1714,8 +1731,7 @@ mod tests {
             end: None,
         };
         assert_eq!(layout.joins, [join]);
-        let doc = parse("> # Going [to it](x.md)\n");
-        let found = crate::search::find("going to", &layout, &doc);
+        let found = crate::search::find("going to", &layout);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].cells, [(0, 2..17), (3, 2..8)]);
     }
@@ -1750,6 +1766,65 @@ mod tests {
         let layout = sized("# *e*\u{301}x\n", 2, 40);
         let texts: Vec<String> = sized_texts(&layout).into_iter().map(|c| c.2).collect();
         assert_eq!(texts, ["e\u{301}", "x"]);
+    }
+
+    /// The bytes the terminal gets for `layout` in a view of `rows` rows.
+    fn sent(layout: &Layout, rows: u16) -> String {
+        use ratatui::backend::{Backend, CrosstermBackend};
+        use ratatui::widgets::{Paragraph, Widget};
+        let area = Rect::new(0, 0, 80, rows);
+        let mut buf = Buffer::empty(area);
+        Paragraph::new(layout.lines.clone()).render(area, &mut buf);
+        heading::draw_sized(&mut buf, area, 0, &layout.sized);
+        let mut bytes = Vec::new();
+        CrosstermBackend::new(&mut bytes)
+            .draw(Buffer::empty(area).diff(&buf).into_iter())
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn control_characters_in_a_sized_heading_never_reach_the_terminal() {
+        let clean = sized("# a]52;c;QUFBb [x](y.md)\n", 2, 80);
+        for (esc, bel) in [
+            ("&#27;", "&#7;"),
+            ("\x1b", "\x07"),
+            ("&#128;", "&#159;"),
+            ("\u{80}", "\u{9f}"),
+            ("&#x9d;", "&#x9c;"),
+            ("\u{9d}", "\u{9c}"),
+            ("\x7f", "&#127;"),
+            // In a style of its own.
+            ("*\x1b*", "**\u{9c}**"),
+        ] {
+            let layout = sized(&format!("# a{esc}]52;c;QUFB{bel}b [x](y.md)\n"), 2, 80);
+            // Cut by the bottom of the view, then whole: as if the control
+            // characters were not there, so the columns are right too.
+            for rows in [1, 2] {
+                assert_eq!(sent(&layout, rows), sent(&clean, rows), "{esc:?} {rows}");
+            }
+            assert_eq!(sized_texts(&layout), sized_texts(&clean), "{esc:?}");
+            assert_eq!(layout.links, clean.links, "{esc:?}");
+        }
+        // An entity in the alt text of an image in HTML.
+        let image = |esc, bel| {
+            let alt = format!("{esc}]52;c;QUFB{bel}");
+            sized(&format!("# a<img src=\"i.png\" alt=\"{alt}\">\n"), 2, 80)
+        };
+        for (esc, bel) in [("&#27;", "&#7;"), ("&#x9d;", "&#x9d;")] {
+            for rows in [1, 2] {
+                let clean = sent(&image("", ""), rows);
+                assert_eq!(sent(&image(esc, bel), rows), clean, "{esc:?} {rows}");
+            }
+        }
+        // One joined to the character before it is dropped from the middle
+        // of a cell.
+        let layout = sized("# a\u{200D}\x1b]52;c;QUFB\n", 2, 80);
+        assert!(!sent(&layout, 1).contains("\x1b]"));
+        // A tab in code still separates the words.
+        let layout = sized("# `a\tb`\n", 2, 80);
+        let cells = [(2, 1, "a".into()), (4, 1, " ".into()), (6, 1, "b".into())];
+        assert_eq!(sized_texts(&layout), cells);
     }
 
     #[test]
@@ -2430,17 +2505,6 @@ mod tests {
     }
 
     #[test]
-    fn a_table_block_with_no_table_in_it_shows_its_source() {
-        let mut doc = parse("| a |\n|---|\n");
-        let BlockKind::Figure { source, .. } = &mut doc.blocks[0].kind else {
-            panic!("not a table");
-        };
-        *source = "- a | b\n--|--".into();
-        let layout = render(&doc, 40, &no_images());
-        assert_eq!(texts(&layout), ["- a | b", "--|--"]);
-    }
-
-    #[test]
     fn a_table_that_fits_is_drawn_as_text() {
         assert_eq!(
             plain("> | a | b |\n> |---|---|\n> | 1 | 2 |\n", 40),
@@ -2486,6 +2550,19 @@ mod tests {
                 let cols = usize::from(cols.start)..usize::from(cols.end);
                 assert_eq!(cells[row][cols].concat(), text, "width {width}");
             }
+        }
+    }
+
+    #[test]
+    fn a_tab_stops_where_the_text_before_it_is_drawn() {
+        for text in ["ab", LAM_ALEF, "ｶﾞ", "👍🏽", "日本語"] {
+            let mut col = 0;
+            let expanded = expand_tabs(&format!("{text}\t|"), &mut col);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 12, 1));
+            buf.set_string(0, 0, expanded, Style::new());
+            let bar = buf.content.iter().position(|c| c.symbol() == "|").unwrap();
+            assert_eq!(bar % TAB_WIDTH, 0, "{text}");
+            assert_eq!(bar + 1, col, "{text}");
         }
     }
 
@@ -2627,17 +2704,20 @@ mod tests {
                 BlockRows {
                     span: 0..4,
                     rows: 0..1,
-                    image: None
+                    image: None,
+                    heading: None,
                 },
                 BlockRows {
                     span: 5..21,
                     rows: 2..4,
-                    image: Some(image)
+                    image: Some(image),
+                    heading: None,
                 },
                 BlockRows {
                     span: 22..26,
                     rows: 5..6,
-                    image: None
+                    image: None,
+                    heading: None,
                 },
             ]
         );
@@ -2705,6 +2785,21 @@ mod tests {
     }
 
     #[test]
+    fn an_image_among_html_paragraphs_shows_as_markdown_without_graphics() {
+        for md in [
+            "> <p>one</p>\n> <p><img src=\"a.png\"></p>\n> <p>two</p>\n",
+            "<p>one</p>\r\n<p><img src=\"a.png\"></p>\r\n<p>two</p>\r\n",
+            "  <p>one</p>\n<p><img src=\"a.png\"></p>\n<p>two</p>\n",
+        ] {
+            let doc = doc::parse(md);
+            let layout = render(&doc, 40, &Images::text());
+            let shown: Vec<String> = layout.lines.iter().map(Line::to_string).collect();
+            let image = |l: &String| l.trim_start_matches("│ ") == "![](a.png)";
+            assert!(shown.iter().any(image), "{md:?}: {shown:?}");
+        }
+    }
+
+    #[test]
     fn heading_images_are_asked_for_only_with_graphics() {
         let doc = parse("# Title\n");
         assert!(render(&doc, 40, &Images::text()).headings.is_empty());
@@ -2754,8 +2849,8 @@ mod tests {
         for start in ["xxxx", "👍🏽", "👍🏽xx", "ｶﾞx"] {
             let doc = parse(&format!("```\n{start}xxxxx界\n```\n"));
             let layout = layout(&doc, 10, &no_images(), Some(BG), None);
-            assert_eq!(crate::search::find("x界", &layout, &doc).len(), 1);
-            assert_eq!(crate::search::find("x 界", &layout, &doc), []);
+            assert_eq!(crate::search::find("x界", &layout).len(), 1);
+            assert_eq!(crate::search::find("x 界", &layout), []);
         }
     }
 
@@ -2789,7 +2884,7 @@ mod tests {
             vec!["│ mermaid: boom;", "│ showing the source", "│ graph LR"]
         );
         // And the note is searched across its wrap.
-        let found = crate::search::find("boom; showing", &render(&doc, 20, &images), &doc);
+        let found = crate::search::find("boom; showing", &render(&doc, 20, &images));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].rows(), 0..2);
     }
@@ -3178,9 +3273,9 @@ graph TD
     }
 
     #[test]
-    fn html_and_markdown_scripts_keys_and_underline_are_styled() {
+    fn html_scripts_keys_and_underline_are_styled() {
         let lines = render(
-            &parse("H<sub>2</sub>O ^2n^ <sup>Q</sup> <kbd>Ctrl</kbd> <u>u</u> <sub>a b</sub>\n"),
+            &parse("H<sub>2</sub>O <sup>2n</sup> <sup>Q</sup> <kbd>Ctrl</kbd> <u>u</u> <sub>a b</sub>\n"),
             40,
             &no_images(),
         )
@@ -3189,6 +3284,89 @@ graph TD
         assert_eq!(
             styled(&lines),
             ["[H₂O ²ⁿ |][Q|DIM][ |][Ctrl|REVERSED][ |][u|UNDERLINED][ |][a b|DIM]"]
+        );
+    }
+
+    #[test]
+    fn html_in_a_table_cell_reads_as_in_a_paragraph() {
+        let html = "H<sub>2</sub>O <sup>Q</sup> <kbd>Ctrl</kbd> <b>b <i>i</i></b> <u>u</u> \
+                    <s>s</s> <a href=\"x\">l</a> <x>y</x> <img src=\"i.png\" alt=\"A\"> z";
+        let paragraph = styled(&render(&parse(html), 80, &no_images()).lines).remove(0);
+        let table = format!("| h |\n|---|\n| {html} |\n| <b>open | </b>\n| c |");
+        let lines = styled(&render(&parse(&table), 80, &no_images()).lines);
+        assert!(lines[3].contains(&paragraph), "{paragraph}\n{}", lines[3]);
+        // A tag left open ends with its cell.
+        assert!(lines[4].contains("[open|BOLD]"), "{}", lines[4]);
+        assert!(lines[5].contains("[c"), "{}", lines[5]);
+        assert!(!lines[5].contains("BOLD"), "{}", lines[5]);
+        assert_eq!(spots(&table, 80).len(), 1);
+    }
+
+    #[test]
+    fn an_escaped_pipe_in_html_in_a_table_cell_is_a_pipe() {
+        let md = "| <a href=\"u?q=a\\|b\">l</a> <img src=\"i.png\" alt=\"a \\| b\"> <x y=\"\\|\"> |\n|---|\n";
+        assert_eq!(plain(md, 60)[1], "│ l [image: a | b] <x y=\"|\"> │");
+        assert_eq!(spots(md, 60), [("u?q=a|b".to_string(), vec![(1, 2..3)])]);
+    }
+
+    #[test]
+    fn references_in_a_table_cell_read_as_in_a_paragraph() {
+        for (text, shown) in [
+            ("[docs][1]", "docs"),
+            ("[Guide][]", "Guide"),
+            ("[guide]", "guide"),
+            ("![pic][1]", "[image: pic]"),
+            ("x[^note]", "x[1]"),
+            ("[none][] and [^none]", "[none][] and [^none]"),
+        ] {
+            let md = format!(
+                "{text}\n\n| h |\n|---|\n| {text} |\n\n\
+                 [1]: https://x.y\n[guide]: https://g.h\n\n[^note]: In table.\n"
+            );
+            let layout = render(&parse(&md), 60, &no_images());
+            let lines = styled(&layout.lines);
+            assert_eq!(texts(&layout)[0], shown);
+            assert!(lines[5].contains(&lines[0]), "{}\n{}", lines[0], lines[5]);
+            let dests = |row| -> Vec<&str> {
+                let on = layout.links.iter().filter(|l| l.cells[0].0 == row);
+                on.map(|l| l.link.dest.as_str()).collect()
+            };
+            assert_eq!(dests(0), dests(5), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_footnote_referenced_only_in_a_table_cell_is_numbered_and_listed() {
+        let md = "a[^b]\n\n| h |\n|---|\n| x[^note] |\n\n[^note]: In table.\n[^b]: First.\n";
+        let lines = plain(md, 40);
+        assert_eq!(lines[5], "│ x[2] │");
+        assert_eq!(lines[lines.len() - 2..], ["1. First. ↩", "2. In table. ↩"]);
+    }
+
+    #[test]
+    fn a_comment_in_a_table_cell_is_hidden() {
+        assert_eq!(
+            plain(
+                "| x <!-- hidden --> y | z <!-- c --> |\n|---|---|\n| <!-- a --> | w |\n",
+                40
+            ),
+            [
+                "┌─────┬───┐",
+                "│ x y │ z │",
+                "├─────┼───┤",
+                "│     │ w │",
+                "└─────┴───┘"
+            ]
+        );
+    }
+
+    #[test]
+    fn links_either_side_of_a_br_in_a_table_cell_take_their_own_cells() {
+        let md = "| [aa](x)<br>b [cc](y) | d |\n|---|---|\n| 1 | [2](z) |\n";
+        let link = |dest: &str, row, cols| (dest.to_string(), vec![(row, cols)]);
+        assert_eq!(
+            spots(md, 40),
+            [link("x", 1, 2..4), link("y", 2, 4..6), link("z", 4, 9..10)]
         );
     }
 

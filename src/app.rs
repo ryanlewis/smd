@@ -31,7 +31,7 @@ use crate::help;
 use crate::highlight;
 use crate::images::{self, Images};
 use crate::kitty;
-use crate::render::{Layout, render_folds};
+use crate::render::{Layout, drawn_width, render_folds};
 use crate::search::{self, Search};
 use crate::theme;
 use crate::vault::{self, Target, Vault};
@@ -202,23 +202,27 @@ impl View {
     }
 
     /// Scroll to the anchor named `wanted`, such as a footnote, or else the
-    /// heading it leads to, opening any shut fold around it. Returns false
-    /// when there is neither.
+    /// heading or named HTML tag it leads to, opening any shut fold around
+    /// it. Returns false when there is none.
     pub fn jump_to_heading(&mut self, wanted: &str) -> bool {
         let anchor = self.doc.anchor(wanted.trim_start_matches('#'));
-        let heading = || vault::find_heading(&self.doc.source, &self.doc.blocks, wanted, true);
+        let heading = || vault::find_heading(&self.doc, wanted, true);
         let Some(at) = anchor.or_else(heading) else {
             return false;
         };
         self.open_folds_around(at);
         let blocks = &self.layout.blocks;
+        let starting = |at: usize| blocks.iter().find(|b| b.span.start == at);
         let block = match anchor {
             // The innermost block the anchor is in.
             Some(_) => blocks.iter().rfind(|b| b.span.contains(&at)),
-            None => blocks.iter().find(|b| b.span.start == at),
+            None => starting(at).or_else(|| starting(self.doc.block_start(at)?)),
         };
         if let Some(b) = block {
             self.scroll = b.rows.start.min(self.max_scroll());
+        } else if anchor.is_none() {
+            // The name of an HTML tag with nothing after it.
+            self.scroll = self.max_scroll();
         }
         true
     }
@@ -246,7 +250,7 @@ impl View {
         // The match is only the same one while its block's text is.
         let kept = kept.zip(span).and_then(|((a, nth), span)| {
             let a = a.moved(&old.source, &self.doc.source)?;
-            let text = &old.source[span.clone()];
+            let text = old.source.get(span.clone())?;
             let new = self.doc.source.get(a.start..a.start + span.len());
             (new == Some(text)).then_some((a, nth))
         });
@@ -586,7 +590,7 @@ impl View {
         let room = row.width.saturating_sub(right_width);
         // The message wins on a pane too narrow for both.
         let left = self.prompt.as_ref().or(self.notice.as_ref());
-        let left_width = left.map_or(0, |l| l.width() as u16 + 1);
+        let left_width = left.map_or(0, |l| drawn_width(l) as u16 + 1);
         let (left_row, right_row) = if right_width <= row.width && left_width <= room {
             let right_row = Rect::new(row.x + room, row.y, row.width - room, 1);
             (Rect::new(row.x, row.y, room, 1), Some(right_row))
@@ -773,7 +777,7 @@ impl View {
     /// still there.
     fn refresh_search(&mut self, kept: Option<(Anchor, usize)>) {
         let kept = kept.and_then(|(anchor, nth)| Some((self.block(&anchor)?.rows.clone(), nth)));
-        self.search.refresh(&self.layout, &self.doc, kept);
+        self.search.refresh(&self.layout, kept);
         if self.search.typing {
             self.prompt = Some(self.search.prompt());
         }
@@ -840,13 +844,10 @@ impl View {
     fn open_folds_around(&mut self, at: usize) {
         loop {
             let layout = &self.layout;
-            let shut = layout.folds.iter().find(|f| {
-                !f.open
-                    && layout
-                        .blocks
-                        .iter()
-                        .any(|b| b.span.start == f.at && b.span.contains(&at))
-            });
+            let shut = layout
+                .folds
+                .iter()
+                .find(|f| !f.open && self.doc.starting(f.at).is_some_and(|b| b.holds(at)));
             let Some(fold) = shut else {
                 return;
             };
@@ -1253,7 +1254,10 @@ impl Browser {
         }
         match std::fs::read_to_string(&self.path) {
             Ok(source) => {
-                self.view.replace(parse(&self.vault, &source, &self.path));
+                self.vault.refresh();
+                let doc = parse(&self.vault, &source, &self.path);
+                self.view.images.look_again(&doc.blocks, &self.view.base);
+                self.view.replace(doc);
                 self.view.set_notice(None);
                 self.covered = None;
                 self.check_tasks();
@@ -1335,7 +1339,13 @@ impl Browser {
     }
 
     fn follow(&mut self, link: &Link) {
-        match self.vault.follow(link, &self.path) {
+        let mut target = self.vault.follow(link, &self.path);
+        // The note may have been made or moved since the files were looked at.
+        let wrong = matches!(target, Target::Missing(_)) || self.vault.stale();
+        if link.wiki && wrong && self.vault.look_again() {
+            target = self.vault.follow(link, &self.path);
+        }
+        match target {
             Target::Note { path, heading } if path == self.path && !self.piped => {
                 if let Some(h) = heading {
                     self.jump_here(&h);
@@ -2682,6 +2692,32 @@ mod tests {
     }
 
     #[test]
+    fn headings_in_an_embedded_note_are_found_as_text_and_as_images() {
+        let b = "# Weather\n\n> # Weather\n\n- # Weather\n\n<details open>\n\
+                 <summary>More</summary>\n\n# Weather\n\n</details>\n\n![[c]]\n\nweather\n";
+        let files = [("a.md", "![[b]]\n"), ("b.md", b), ("c.md", "# Weather\n")];
+        let (mut b, _dir) = browser("embed-search", &files);
+        let v = &mut b.view;
+        v.search.term = "weather".into();
+        v.refresh_search(None);
+        assert_eq!(v.search.matches.len(), 6);
+        // Without a font they stay text.
+        if v.layout.headings.is_empty() {
+            return;
+        }
+
+        crate::images::tests::settle(&mut v.images);
+        v.relayout(None);
+        let images = v.layout.blocks.iter().filter(|b| b.image.is_some());
+        let mut rows: Vec<usize> = images.map(|b| b.rows.start).collect();
+        assert_eq!(rows.len(), 5);
+        let last = |l: &Line| l.to_string().contains("weather");
+        rows.push(v.layout.lines.iter().position(last).unwrap());
+        let found: Vec<usize> = v.search.matches.iter().map(|m| m.row).collect();
+        assert_eq!(found, rows);
+    }
+
+    #[test]
     fn a_current_match_in_an_image_heading_is_brought_back_whole() {
         // Pushed out below the view, all three rows of the image come back.
         let mut v = needle_as_an_image_on_row_8();
@@ -2887,6 +2923,18 @@ mod tests {
         under.set_diff_option(CellDiffOption::Skip);
         hyperlink(&mut under, 0, "https://e.com");
         assert_eq!(under.symbol(), " ");
+    }
+
+    #[test]
+    fn a_notice_is_measured_by_the_columns_it_is_drawn_in() {
+        let mut v = new_view("one\n");
+        // Five columns, with the page right after them if it is counted as
+        // three.
+        v.set_notice(Some("لالاx".into()));
+        let mut terminal = Terminal::new(TestBackend::new(15, 3)).unwrap();
+        terminal.draw(|f| v.draw(f)).unwrap();
+        let bottom = rows(terminal.backend().buffer()).pop().unwrap();
+        assert_eq!(bottom.trim_end(), "لالاx");
     }
 
     #[test]
@@ -3189,6 +3237,19 @@ mod tests {
         assert_eq!(rows(&b), 4);
         b.view.show(parse(note), dir.to_path_buf());
         assert_eq!(rows(&b), 3);
+    }
+
+    #[test]
+    fn a_reload_on_a_match_in_details_in_a_quote_keeps_the_match() {
+        let md = "> <p>\n> 日本<details open><summary>needle</summary>a</details>\n";
+        let (mut b, _dir) = browser("reload-details", &[("a.md", md)]);
+        for c in "/needle".chars() {
+            enter(&mut b, KeyCode::Char(c));
+        }
+        enter(&mut b, KeyCode::Enter);
+        assert_eq!(b.view.search.current, Some(0));
+        enter(&mut b, KeyCode::Char('r'));
+        assert_eq!(b.view.search.current, Some(0));
     }
 
     #[test]
@@ -3565,6 +3626,27 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_wiki_link_goes_to_the_heading_under_the_others() {
+        let steps = "# Two\n\none\n\n# One\n\n## Two\n\ntwo\n\n";
+        let a = format!("{steps}{}", paragraphs(10));
+        let (mut b, _dir) = browser(
+            "nested-links",
+            &[("a.md", &a), ("b.md", "![[a#One#Two]]\n\n[[a#One#Two]]\n")],
+        );
+        let row = |b: &Browser| b.view.layout.lines[b.view.scroll + 2].to_string();
+        b.follow(&wiki("#One#Two"));
+        assert_eq!(row(&b), "two");
+        b.follow(&wiki("#Two"));
+        assert_eq!(row(&b), "one");
+        b.follow(&wiki("b"));
+        b.follow(&wiki("a#One#Two"));
+        assert_eq!(row(&b), "two");
+        b.follow(&wiki("#Two#One"));
+        assert!(status_row(&mut b).starts_with("no heading found: Two#One"));
+        assert_eq!(row(&b), "two");
+    }
+
+    #[test]
     fn a_wiki_link_goes_to_the_heading_with_its_text_before_a_numbered_one() {
         let steps = "# step\n\none\n\n# step\n\ntwo\n\n# step-1\n\nthree\n\n";
         let a = format!("![[b]]\n\n{steps}{}", paragraphs(10));
@@ -3583,6 +3665,192 @@ mod tests {
         let back = b.view.layout.links.last().unwrap().link.clone();
         b.follow(&back);
         assert_eq!(row(&b), "three");
+    }
+
+    /// The first line with text on it from the top of a 40x5 view of `md`
+    /// gone to `name`. Paragraphs follow, so any line can be at the top.
+    fn at_name(md: &str, name: &str) -> String {
+        let mut v = new_view(&format!("{0}{md}\n\n{0}", paragraphs(10)));
+        v.resize(40, 5);
+        assert!(v.jump_to_heading(name), "{name} in {md:?}");
+        let mut shown = v.layout.lines[v.scroll..].iter().map(|l| l.to_string());
+        let line = shown.find(|l| !l.trim_matches([' ', '│']).is_empty());
+        line.unwrap_or_default()
+    }
+
+    #[test]
+    fn jump_to_a_named_html_tag() {
+        for (md, line) in [
+            ("<a name=\"x\"></a>\n\n## Next", "Next"),
+            ("## <a id='x'></a>C#", "C#"),
+            ("<a name=\"x\"></a>\n## Under", "Under"),
+            ("- one\n- <a name=\"x\"></a>two\n- three", "• two"),
+            ("- one\n- two <a name=\"x\"></a>\n- three", "• two"),
+            (
+                "- one\n\n  <p><a name=\"x\"></a></p>\n\n  two\n\n- three",
+                "  two",
+            ),
+            ("> one\n>\n> <p><a name=\"x\"></a></p>\n>\n> two", "│ two"),
+            ("> one\n>\n> <p><a name=\"x\"></a></p>\n\ntwo", "two"),
+            (
+                "> <p>é\n> é</p><p>é</p>\n> <p><a name=\"x\"></a>two</p>",
+                "│ é é",
+            ),
+            // An HTML block of several paragraphs is shown from its top.
+            (
+                "<p>one</p>\n<p><a name=\"x\"></a>two</p>\n<p>three</p>",
+                "one",
+            ),
+            ("<p>one <a name=\"x\"></a></p>\n<p>two</p>", "one"),
+            (
+                "<div align=\"center\"><a name=\"x\"></a></div>",
+                "<div align=\"center\"><a name=\"x\"></a></di",
+            ),
+            ("<h1 id=\"x\">Title</h1>", "<h1 id=\"x\">Title</h1>"),
+            (
+                "<details id=\"x\"><summary>S</summary>\n\nin\n\n</details>",
+                "▾ S",
+            ),
+            (
+                "<details><summary><a name=\"x\"></a>S</summary>\n\nin\n\n</details>",
+                "▾ S",
+            ),
+            (
+                "<details><summary>S</summary>\n\none\n\n<a name=\"x\"></a>two\n\n</details>",
+                "  two",
+            ),
+            (
+                "<details><summary>S</summary>\n<p>one</p>\n<p id=\"y\">two</p>\n<p><a name=\"x\"></a>three</p>\n</details>",
+                "▾ S",
+            ),
+            (
+                "<div>a</div>\n<details><summary>S</summary></details>\n<div id=\"x\">b</div>",
+                "<div>a</div>",
+            ),
+            // Footnotes are drawn at the end, wherever they are written.
+            (
+                "<p><a id=\"x\"></a></p>\n\n[^1]: A note.\n\n## Section\n\nText[^1]",
+                "Section",
+            ),
+        ] {
+            assert_eq!(at_name(md, "x"), line, "{md:?}");
+        }
+        // One in a table goes to the table.
+        assert!(at_name("| a |\n|---|\n| <a name=\"x\"></a>b |", "x").starts_with('┌'));
+        assert!(at_name("| a |\n|---|\n| <a name=\"x\\|y\"></a>b |", "x|y").starts_with('┌'));
+        let mut v = new_view(
+            "`<a name=\"x\">` <!-- <a name=\"x\"> --> %%<a name=\"x\">%% <b name=\"x\">\n",
+        );
+        assert!(!v.jump_to_heading("x"));
+    }
+
+    #[test]
+    fn jump_to_a_name_with_nothing_after_it_goes_to_the_end() {
+        let mut v = new_view(&format!("{}<p><a id=\"x\"></a></p>\n", paragraphs(10)));
+        v.resize(20, 5);
+        assert!(v.jump_to_heading("x"));
+        assert_eq!(v.scroll, v.max_scroll());
+    }
+
+    #[test]
+    fn what_looks_like_a_tag_in_a_script_is_not_a_name() {
+        for tag in ["script", "style", "textarea"] {
+            let md = format!("<{tag}>\n'<a name=\"usage\"></a>';\n</{tag}>\n\n## Usage");
+            assert_eq!(at_name(&md, "usage"), "Usage", "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_heading_in_a_footnote_comes_after_those_in_the_body() {
+        let md = "Text[^1]\n\n[^1]: Note\n\n    ## Usage\n\n## Usage\n\nbody";
+        let doc = parse(md);
+        let body = md.rfind("## Usage");
+        assert_eq!(vault::find_heading(&doc, "#Usage", true), body);
+        assert_eq!(vault::find_heading(&doc, "usage", true), body);
+    }
+
+    #[test]
+    fn a_name_opens_only_the_folds_it_is_in() {
+        let two = "<details id=\"q1\"><summary>Q1</summary>A1</details>\n\
+                   <details id=\"q2\"><summary>Q2</summary>A2</details>";
+        let then = |next: &str| {
+            format!("<details><summary>S</summary>\n\nlong body\n\n</details>\n{next}")
+        };
+        for (md, name, line, open) in [
+            (two, "q1", "▾ Q1", vec![true, false]),
+            (two, "q2", "▾ Q2", vec![false, true]),
+            (
+                &format!("<div>a</div>\n{two}"),
+                "q2",
+                "▾ Q2",
+                vec![false, true],
+            ),
+            (
+                &format!("{two}\n<p id=\"x\">b</p>"),
+                "x",
+                "▸ Q1",
+                vec![false, false],
+            ),
+            (
+                &then("<h2 id=\"x\">Next</h2>"),
+                "x",
+                "<h2 id=\"x\">Next</h2>",
+                vec![false],
+            ),
+            (&then("<a id=\"x\"></a>\n\nNext"), "x", "Next", vec![false]),
+            (
+                &format!("> {}", then("<h2 id=\"x\">é</h2>").replace('\n', "\n> ")),
+                "x",
+                "│ <h2 id=\"x\">é</h2>",
+                vec![false],
+            ),
+            (
+                "<a id=\"x\"></a>\n\n<details><summary>S</summary>\n\nin\n\n</details>",
+                "x",
+                "▸ S",
+                vec![false],
+            ),
+        ] {
+            let md = format!("{0}{md}\n\n{0}", paragraphs(10));
+            let mut v = new_view(&md);
+            v.resize(40, 5);
+            assert!(v.jump_to_heading(name), "{name} in {md:?}");
+            let shown = v.layout.lines[v.scroll..].iter().map(|l| l.to_string());
+            let first = shown
+                .into_iter()
+                .find(|l| !l.trim_matches([' ', '│']).is_empty());
+            assert_eq!(first.as_deref(), Some(line), "{name} in {md:?}");
+            let folds: Vec<bool> = v.layout.folds.iter().map(|f| f.open).collect();
+            assert_eq!(folds, open, "{name} in {md:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_drawn_before_a_heading_in_a_footnote_wins() {
+        let md = "Text[^1]\n\n[^1]: Note <a id=\"note\"></a>\n\n    ## Usage\n\nbody\n\n\
+                  <a name=\"usage\"></a>Name";
+        let doc = parse(md);
+        let name = md.find("<a name");
+        assert_eq!(vault::find_heading(&doc, "usage", true), name);
+        // Names in footnotes are not read.
+        assert_eq!(vault::find_heading(&doc, "note", true), None);
+    }
+
+    #[test]
+    fn a_name_or_a_heading_wins_by_which_is_first_and_the_heading_for_a_wiki_link() {
+        let name = "<a name=\"faq\"></a>Name\n\n";
+        let (first, last) = (
+            format!("{name}{}# FAQ", paragraphs(3)),
+            format!("# FAQ\n\n{}{name}", paragraphs(3)),
+        );
+        assert_eq!(at_name(&first, "faq"), "Name");
+        assert_eq!(at_name(&last, "faq"), "FAQ");
+        assert_eq!(at_name(&first, "#faq"), "FAQ");
+        assert_eq!(at_name(&last, "#faq"), "FAQ");
+        assert_eq!(at_name(name, "#faq"), "Name");
+        // A heading that only matches loosely does not win.
+        let loose = "# v1.10\n\n<a name=\"v1-10\"></a>Name";
+        assert_eq!(at_name(loose, "v1-10"), "Name");
     }
 
     #[test]
@@ -3935,12 +4203,9 @@ mod tests {
             ("Two\\\nLines\n===\n\n# Two\n", "two lines", "Two"),
         ] {
             let doc = parse(md);
-            let found = vault::find_heading(&doc.source, &doc.blocks, wanted, true);
+            let found = vault::find_heading(&doc, wanted, true);
             assert_eq!(found, md.find(at), "{md:?}");
-            assert_eq!(
-                vault::find_heading(&doc.source, &doc.blocks, "missing", true),
-                None
-            );
+            assert_eq!(vault::find_heading(&doc, "missing", true), None);
         }
     }
 
@@ -4269,6 +4534,148 @@ mod tests {
         press_all(&mut b, "r");
         let text: Vec<String> = b.view.layout.lines.iter().map(|l| l.to_string()).collect();
         assert!(text.iter().any(|l| l.contains("new")), "{text:?}");
+    }
+
+    #[test]
+    fn r_loads_only_the_images_whose_files_changed() {
+        use crate::images::tests::{png, settle};
+        let md = "![a](a.png)\n\n![b](b.png)\n\n![c](c.png)\n";
+        let (mut b, dir) = browser("reload-images", &[("a.md", md)]);
+        settle(&mut b.view.images);
+        std::fs::write(dir.join("a.png"), png(8, 16)).unwrap();
+        std::fs::write(dir.join("b.png"), png(8, 16)).unwrap();
+        // The images `r` gives, and what the terminal is sent for them.
+        let mut reload = || {
+            press_all(&mut b, "r");
+            settle(&mut b.view.images);
+            b.view.relayout(None);
+            let placed = b.view.layout.placements();
+            let mut out = Vec::new();
+            b.view.flush_images(&mut out).unwrap();
+            (placed, commands(out))
+        };
+        let (old, _) = reload();
+        assert_eq!(old.len(), 2);
+        assert_eq!(reload(), (old.clone(), Vec::new()));
+
+        // Longer, as it may be written at the same time by the clock.
+        let longer = [png(80, 32), vec![0]].concat();
+        std::fs::write(dir.join("a.png"), longer).unwrap();
+        std::fs::write(dir.join("c.png"), png(8, 16)).unwrap();
+        let (new, sent) = reload();
+        assert_eq!((new[0].cols, new[0].rows), (10, 2));
+        assert_eq!(new[1], old[1]);
+        let (a, c) = (new[0].id, new[2].id);
+        assert_eq!(
+            sent,
+            vec![
+                format!("\x1b_Ga=d,d=I,i={},q=2", old[0].id),
+                format!("\x1b_Ga=t,f=100,i={a},q=2,m=0"),
+                format!("\x1b_Ga=p,U=1,i={a},p=1,c=10,r=2,q=2"),
+                format!("\x1b_Ga=t,f=100,i={c},q=2,m=0"),
+                format!("\x1b_Ga=p,U=1,i={c},p=1,c=1,r=1,q=2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn r_keeps_the_picture_and_the_place_until_the_new_one_is_ready() {
+        use crate::images::tests::{png, settle};
+        let (mut b, dir) = browser("reload-place", &[("a.md", "A\n\n![a](a.png)\n")]);
+        let write = |data: Vec<u8>| std::fs::write(dir.join("a.png"), data).unwrap();
+        settle(&mut b.view.images);
+        write(png(80, 960));
+        press_all(&mut b, "r");
+        settle(&mut b.view.images);
+        b.view.relayout(None);
+        b.view.flush_images(&mut Vec::new()).unwrap();
+        b.view.scroll_by(25);
+        let old = b.view.layout.placements();
+        assert_eq!((old[0].rows, b.view.scroll), (60, 25));
+
+        // The new one is taller. Longer too, as the clock may say the same.
+        write([png(80, 1120), vec![0]].concat());
+        press_all(&mut b, "r");
+        assert_eq!((b.view.layout.placements(), b.view.scroll), (old, 25));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !b.view.receive_images() {
+            assert!(Instant::now() < deadline, "image not ready");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let new = b.view.layout.placements();
+        assert_eq!((new[0].rows, b.view.scroll), (70, 25));
+
+        // One that cannot be read leaves the old one, but one that is gone
+        // does not.
+        write(b"half a picture".to_vec());
+        press_all(&mut b, "r");
+        settle(&mut b.view.images);
+        b.view.relayout(None);
+        assert_eq!(b.view.layout.placements(), new);
+        std::fs::remove_file(dir.join("a.png")).unwrap();
+        press_all(&mut b, "r");
+        settle(&mut b.view.images);
+        b.view.relayout(None);
+        assert!(b.view.layout.placements().is_empty());
+    }
+
+    #[test]
+    fn r_finds_notes_made_moved_or_deleted_since_the_start() {
+        let files = [("a.md", "![[New]] ![[Old]]\n"), ("Old.md", "old\n")];
+        let (mut b, dir) = browser("reload-notes", &files);
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/New.md"), "new\n").unwrap();
+        std::fs::write(dir.join("a.md"), "![[New]]\n").unwrap();
+        press_all(&mut b, "r");
+        let text = |b: &Browser| -> String {
+            let lines = b.view.layout.lines.iter();
+            lines.map(|l| format!("{l}\n")).collect()
+        };
+        assert!(text(&b).contains("new"), "{}", text(&b));
+
+        std::fs::rename(dir.join("Old.md"), dir.join("sub/Old.md")).unwrap();
+        std::fs::remove_file(dir.join("sub/New.md")).unwrap();
+        press_all(&mut b, "r");
+        assert!(!text(&b).contains("new"), "{}", text(&b));
+        assert_eq!(
+            b.vault.follow(&wiki("Old"), &b.path),
+            Target::Note {
+                path: dir.join("sub/Old.md"),
+                heading: None
+            }
+        );
+    }
+
+    #[test]
+    fn following_a_wiki_link_that_is_not_found_looks_again() {
+        let files = [("a.md", "[[New]] [[Old]]\n"), ("Old.md", "old\n")];
+        let (mut b, dir) = browser("follow-again", &files);
+        b.go(Go::Follow(wiki("New")));
+        assert!(status_row(&mut b).starts_with("no note found: New"));
+        std::fs::write(dir.join("New.md"), "new\n").unwrap();
+        b.go(Go::Follow(wiki("New")));
+        assert_eq!(b.path, dir.join("New.md"));
+        // One that moved is not where it was.
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::rename(dir.join("Old.md"), dir.join("sub/Old.md")).unwrap();
+        b.go(Go::Follow(wiki("Old")));
+        assert_eq!(b.path, dir.join("sub/Old.md"));
+        // One that was deleted is not found.
+        b.go(Go::Back);
+        std::fs::remove_file(dir.join("sub/Old.md")).unwrap();
+        b.go(Go::Follow(wiki("Old")));
+        assert!(status_row(&mut b).starts_with("no note found: Old"));
+    }
+
+    #[test]
+    fn a_moved_note_is_followed_rather_than_another_of_its_name() {
+        let files = [("a/a.md", "[[P]]\n"), ("a/P.md", "P\n"), ("b/P.md", "P\n")];
+        let (mut b, dir) = browser("follow-moved", &files);
+        assert!(b.vault.wiki("P", &b.path).is_some());
+        std::fs::create_dir(dir.join("a/sub")).unwrap();
+        std::fs::rename(dir.join("a/P.md"), dir.join("a/sub/P.md")).unwrap();
+        b.go(Go::Follow(wiki("P")));
+        assert_eq!(b.path, dir.join("a/sub/P.md"));
     }
 
     #[test]

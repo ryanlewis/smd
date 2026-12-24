@@ -1,6 +1,10 @@
 //! A small, tolerant scanner for the HTML people write in markdown: tags,
 //! their attributes and comments. It does not build a tree.
 
+use std::borrow::Cow;
+
+use pulldown_cmark::{Event, Parser};
+
 /// One piece of an HTML string.
 #[derive(Debug, PartialEq)]
 pub enum Piece<'a> {
@@ -33,9 +37,9 @@ pub struct Tag<'a> {
 }
 
 impl Tag<'_> {
-    /// The value of the attribute `name`, in any case. An attribute with no
-    /// value has an empty one.
-    pub fn attr(&self, name: &str) -> Option<&str> {
+    /// The value of the attribute `name`, in any case, with its entities
+    /// decoded. An attribute with no value has an empty one.
+    pub fn attr(&self, name: &str) -> Option<Cow<'_, str>> {
         let mut rest = self.attrs;
         loop {
             rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
@@ -52,7 +56,7 @@ impl Tag<'_> {
                 None => ("", after),
             };
             if key.eq_ignore_ascii_case(name) {
-                return Some(value);
+                return Some(decode(value));
             }
             rest = after;
         }
@@ -70,6 +74,41 @@ fn value(s: &str) -> (&str, &str) {
     }
     let end = s.find(char::is_whitespace).unwrap_or(s.len());
     s.split_at(end)
+}
+
+/// The characters HTML reads `&#128;` to `&#159;` as: those Windows-1252 has
+/// there, or the number's own where it has none.
+const WINDOWS_1252: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+
+/// `text` with its entities, such as `&amp;` and `&#38;`, as the characters
+/// they stand for. Each ends in `;`, as in markdown, and an `&` that starts
+/// none is kept.
+pub fn decode(text: &str) -> Cow<'_, str> {
+    let mut parts = text.split('&');
+    let mut out = parts.next().unwrap_or("").to_string();
+    if out.len() == text.len() {
+        return Cow::Borrowed(text);
+    }
+    for part in parts {
+        let end = part.find(|c: char| !c.is_ascii_alphanumeric() && c != '#');
+        let end = end.filter(|&i| part[i..].starts_with(';'));
+        let (name, rest) = part.split_at(end.map_or(0, |i| i + 1));
+        // Only the parser has the list of names, so it reads each entity as
+        // a paragraph of its own.
+        for event in Parser::new(&format!("&{name}")) {
+            if let Event::Text(t) = event {
+                out.extend(t.chars().map(|c| match c {
+                    '\u{80}'..='\u{9f}' => {
+                        let nth = c as usize - 0x80;
+                        WINDOWS_1252.chars().nth(nth).unwrap_or(c)
+                    }
+                    _ => c,
+                }));
+            }
+        }
+        out.push_str(rest);
+    }
+    Cow::Owned(out)
 }
 
 /// `html` split into text, comments and tags. A `<` that starts neither is
@@ -140,6 +179,24 @@ pub fn without_comments(mut pieces: Vec<Piece<'_>>) -> Vec<Piece<'_>> {
         Piece::Text(_) => true,
     });
     pieces
+}
+
+/// The opening tags in `html`. What looks like one in a `<script>`, `<style>`
+/// or `<textarea>` is text.
+pub fn open_tags(html: &str) -> Vec<Tag<'_>> {
+    let mut tags: Vec<Tag> = Vec::new();
+    // Whether the last of the tags opened one of those, not yet closed.
+    let mut text = false;
+    for piece in pieces(html) {
+        let Piece::Tag(t) = piece else { continue };
+        if text {
+            text = !(t.close && tags.last().is_some_and(|open| open.name == t.name));
+        } else if !t.close {
+            text = matches!(t.name.as_str(), "script" | "style" | "textarea");
+            tags.push(t);
+        }
+    }
+    tags
 }
 
 /// The tag at the start of `s`, if one is there.
@@ -225,10 +282,10 @@ mod tests {
             panic!("{pieces:?}");
         };
         assert_eq!(img.raw, html);
-        assert_eq!(img.attr("src"), Some("a b.png"));
-        assert_eq!(img.attr("alt"), Some("it"));
-        assert_eq!(img.attr("width"), Some("200"));
-        assert_eq!(img.attr("hidden"), Some(""));
+        assert_eq!(img.attr("src"), Some("a b.png".into()));
+        assert_eq!(img.attr("alt"), Some("it".into()));
+        assert_eq!(img.attr("width"), Some("200".into()));
+        assert_eq!(img.attr("hidden"), Some("".into()));
         assert_eq!(img.attr("title"), None);
     }
 
@@ -238,9 +295,9 @@ mod tests {
         let [Piece::Tag(a)] = pieces.as_slice() else {
             panic!("{pieces:?}");
         };
-        assert_eq!(a.attr("x"), Some("1"));
-        assert_eq!(a.attr("y"), Some("2"));
-        assert_eq!(a.attr("z"), Some("3"));
+        assert_eq!(a.attr("x"), Some("1".into()));
+        assert_eq!(a.attr("y"), Some("2".into()));
+        assert_eq!(a.attr("z"), Some("3".into()));
     }
 
     #[test]

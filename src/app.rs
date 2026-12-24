@@ -2692,6 +2692,21 @@ mod tests {
     }
 
     #[test]
+    fn the_second_match_in_a_heading_stays_current_when_its_image_arrives() {
+        let (mut b, _dir) = browser("heading-twice", &[("a.md", "# test the test\n\ntest\n")]);
+        press_all(&mut b, "/test");
+        enter(&mut b, KeyCode::Enter);
+        press_all(&mut b, "n");
+        assert_eq!(b.view.search.current, Some(1));
+        crate::images::tests::settle(&mut b.view.images);
+        b.view.relayout(None);
+        assert_eq!(b.view.search.matches.len(), 3);
+        assert_eq!(b.view.search.current, Some(1));
+        press_all(&mut b, "n");
+        assert_eq!(b.view.search.current, Some(2));
+    }
+
+    #[test]
     fn headings_in_an_embedded_note_are_found_as_text_and_as_images() {
         let b = "# Weather\n\n> # Weather\n\n- # Weather\n\n<details open>\n\
                  <summary>More</summary>\n\n# Weather\n\n</details>\n\n![[c]]\n\nweather\n";

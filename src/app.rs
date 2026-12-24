@@ -3588,6 +3588,27 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_wiki_link_goes_to_the_heading_under_the_others() {
+        let steps = "# Two\n\none\n\n# One\n\n## Two\n\ntwo\n\n";
+        let a = format!("{steps}{}", paragraphs(10));
+        let (mut b, _dir) = browser(
+            "nested-links",
+            &[("a.md", &a), ("b.md", "![[a#One#Two]]\n\n[[a#One#Two]]\n")],
+        );
+        let row = |b: &Browser| b.view.layout.lines[b.view.scroll + 2].to_string();
+        b.follow(&wiki("#One#Two"));
+        assert_eq!(row(&b), "two");
+        b.follow(&wiki("#Two"));
+        assert_eq!(row(&b), "one");
+        b.follow(&wiki("b"));
+        b.follow(&wiki("a#One#Two"));
+        assert_eq!(row(&b), "two");
+        b.follow(&wiki("#Two#One"));
+        assert!(status_row(&mut b).starts_with("no heading found: Two#One"));
+        assert_eq!(row(&b), "two");
+    }
+
+    #[test]
     fn a_wiki_link_goes_to_the_heading_with_its_text_before_a_numbered_one() {
         let steps = "# step\n\none\n\n# step\n\ntwo\n\n# step-1\n\nthree\n\n";
         let a = format!("![[b]]\n\n{steps}{}", paragraphs(10));

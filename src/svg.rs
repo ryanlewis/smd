@@ -745,11 +745,16 @@ pub mod tests {
 
     #[test]
     fn a_process_starts_with_no_environment_and_no_terminal() {
-        let script = format!(
-            "[ -z \"$HOME$USER$SHELL\" ] && [ \"$PWD\" = / ] && ! (: < /dev/tty) 2>&- && {}{WAIT}",
-            print(&[HELLO, &frame(PNG, &png(4, 3))].concat())
-        );
-        stand_in(&script, None, LONG).unwrap();
+        // Set by cargo; a shell may set the usual ones itself.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        for check in [
+            "[ -z \"$CARGO_MANIFEST_DIR\" ]",
+            "[ \"$PWD\" = / ]",
+            "! (: < /dev/tty) 2> /dev/null",
+        ] {
+            let script = format!("{check} && {}", picture());
+            assert!(stand_in(&script, None, LONG).is_ok(), "{check}");
+        }
     }
 
     #[test]
@@ -759,7 +764,7 @@ pub mod tests {
         // Asks for a file, then gives the picture if it is sent one: past the
         // SVG's frame of 15 bytes comes the file's tag.
         let script = format!(
-            "{}; [ \"$(dd bs=1 skip=15 count=1 2>&-)\" = f ] && {}{WAIT}",
+            "{}; [ \"$(head -c 16 | tail -c 1)\" = f ] && {}{WAIT}",
             print(&[HELLO, &frame(FILE, b"a.png")].concat()),
             print(&frame(PNG, &png(4, 3)))
         );

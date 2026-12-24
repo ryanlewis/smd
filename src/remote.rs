@@ -377,6 +377,9 @@ mod tests {
         let now = SystemTime::now();
         // One in the cache is not fetched again.
         std::fs::write(&path, &limit).unwrap();
+        // Written at `now`, as the file system's clock may run ahead of it.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(now).unwrap();
         let cached = |now, fetched: &dyn Fn() -> Vec<u8>| {
             super::cached("", Some(&path), now, |_| Ok(fetched()))
         };

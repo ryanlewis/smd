@@ -646,7 +646,7 @@ fn value(after: &str, under: &[&str]) -> String {
         let flow = after.strip_prefix('[').and_then(|v| v.strip_suffix(']'));
         return match flow.and_then(flow_items) {
             Some(items) => list(items.into_iter()),
-            None => unquote(after).to_string(),
+            None => unquote(after),
         };
     }
     if after.is_empty() && under.iter().all(|l| is_item(l.trim())) {
@@ -658,7 +658,7 @@ fn value(after: &str, under: &[&str]) -> String {
         ">" | ">-" | ">+" => lines.join(" "),
         _ => {
             let words = std::iter::once(after).chain(lines.iter().map(|l| l.trim()));
-            unquote(&words.collect::<Vec<_>>().join(" ")).to_string()
+            unquote(&words.collect::<Vec<_>>().join(" "))
         }
     }
 }
@@ -719,14 +719,18 @@ fn dedent<'a>(lines: &[&'a str]) -> Vec<&'a str> {
     lines.iter().map(|l| l[common..].trim_end()).collect()
 }
 
-/// A scalar without the quotes around it.
-fn unquote(s: &str) -> &str {
-    for q in ['"', '\''] {
-        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
-            return &s[1..s.len() - 1];
-        }
+/// A scalar without the quotes around it, and with the quotes and
+/// backslashes escaped in them as they are meant.
+fn unquote(s: &str) -> String {
+    let inside = |q| s.strip_prefix(q)?.strip_suffix(q);
+    if let Some(s) = inside('\'') {
+        return s.replace("''", "'");
     }
-    s
+    if let Some(s) = inside('"') {
+        let parts: Vec<_> = s.split(r"\\").map(|p| p.replace(r#"\""#, "\"")).collect();
+        return parts.join(r"\");
+    }
+    s.to_string()
 }
 
 /// A property's value as inline text, with its wiki links, `[[name]]` or
@@ -4067,6 +4071,21 @@ heading 2 @17..26
         assert_eq!(props("---\ntitle: x # draft\n---\n"), one("title", "x"));
         assert_eq!(props("---\ntitle: \"a # b\"\n---\n"), one("title", "a # b"));
         assert_eq!(props("---\ntag: c#\n---\n"), one("tag", "c#"));
+        for (value, shown) in [
+            ("'it''s'", "it's"),
+            (r#""a \"b\"""#, r#"a "b""#),
+            (r#""C:\\""#, r"C:\"),
+            (r#""\\\"""#, r#"\""#),
+            ("['it''s', \"b\"]", "it's, b"),
+            // Each kind of quote has only its own escape.
+            (r"'a \\ b'", r"a \\ b"),
+            ("\"it''s\"", "it''s"),
+            ("it''s", "it''s"),
+            ("'", "'"),
+            ("''", ""),
+        ] {
+            assert_eq!(props(&format!("---\nk: {value}\n---\n")), one("k", shown));
+        }
         assert_eq!(props("---\n\"a: b\": c\n---\n"), one("a: b", "c"));
     }
 

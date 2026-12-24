@@ -3434,6 +3434,20 @@ mod tests {
     }
 
     #[test]
+    fn a_task_after_a_byte_order_mark_is_ticked_and_the_mark_kept() {
+        let (mut b, dir) = browser("tick-bom", &[("HOME.md", "\u{feff}- [ ] one\n- [ ] two\n")]);
+        let file = || std::fs::read_to_string(dir.join("HOME.md")).unwrap();
+        enter(&mut b, KeyCode::Tab);
+        enter(&mut b, KeyCode::Enter);
+        assert_eq!(file(), "\u{feff}- [x] one\n- [ ] two\n");
+        // Read again from the file, it is still there to untick.
+        b.view.reload(parse(&file()));
+        assert_eq!(b.view.selected, Some(Stop::Task(0)));
+        enter(&mut b, KeyCode::Enter);
+        assert_eq!(file(), "\u{feff}- [ ] one\n- [ ] two\n");
+    }
+
+    #[test]
     fn a_task_is_not_ticked_over_a_change_made_elsewhere() {
         let (mut b, dir) = browser("tick-changed", &[("HOME.md", "- [ ] one\n")]);
         let path = dir.join("HOME.md");

@@ -310,6 +310,17 @@ mod tests {
     }
 
     #[test]
+    fn a_note_with_a_byte_order_mark_is_embedded_as_without() {
+        let b = "\u{feff}# One\n\nx\n\n## Two\n\ny\n";
+        let files = [("a.md", "![[b]]\n\n![[b#One]]"), ("b.md", b)];
+        let v = TempVault::new("embed-bom", &files);
+        let one = ["│ One", "│", "│ x", "│", "│ Two", "│", "│ y", "╰─"];
+        let lines = v.lines("a.md");
+        assert_eq!(lines[1..9], one);
+        assert_eq!(lines[11..], one);
+    }
+
+    #[test]
     fn a_heading_embed_shows_only_its_section() {
         let v = TempVault::new(
             "embed-section",

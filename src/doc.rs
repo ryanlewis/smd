@@ -495,7 +495,7 @@ pub fn parse_for(source: &str, theme: Option<Theme>) -> Document {
             builder.push_block(BlockKind::Frontmatter(block), span.clone());
             span.end
         }
-        None => 0,
+        None => bom(source),
     };
     let body = &source[start..];
     let moved = page_breaks(body, options);
@@ -550,10 +550,15 @@ pub fn parse_for(source: &str, theme: Option<Theme>) -> Document {
     builder.finish()
 }
 
+/// The length of the byte order mark `source` starts with, if it does.
+fn bom(source: &str) -> usize {
+    source.strip_prefix('\u{feff}').map_or(0, |_| 3)
+}
+
 /// The frontmatter block at the very start of `source`, after any byte
 /// order mark, and its span.
 fn frontmatter(source: &str) -> Option<(Frontmatter, Range<usize>)> {
-    let bom = if source.starts_with('\u{feff}') { 3 } else { 0 };
+    let bom = bom(source);
     let text = &source[bom..];
     if !text.starts_with("---") && !text.starts_with("+++") {
         return None;
@@ -2317,7 +2322,7 @@ impl<'a> Builder<'a> {
     fn marks(&mut self, text: &str, range: Range<usize>, exact: bool) {
         let source = self.source;
         let before = |i: usize| match text[..i].chars().next_back() {
-            None if exact => source[..range.start].chars().next_back(),
+            None if exact => source[bom(source)..range.start].chars().next_back(),
             c => c,
         };
         let after = |i: usize| match text[i..].chars().next() {
@@ -4056,6 +4061,27 @@ heading 2 @17..26
         assert_eq!(props("---\ntitle: \"a # b\"\n---\n"), one("title", "a # b"));
         assert_eq!(props("---\ntag: c#\n---\n"), one("tag", "c#"));
         assert_eq!(props("---\n\"a: b\": c\n---\n"), one("a: b", "c"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_change_the_first_line() {
+        for md in [
+            "# Heading\n\n- [ ] task\n",
+            "- [x] task\n",
+            "| a |\n|---|\n",
+            "> quote\n",
+            "```\ncode\n```\n",
+            "#tag and ==this==\n",
+            "text <a name=\"x\"></a>[^1]\n\n[^1]: note\n",
+            "---\nnot: frontmatter\n",
+            "",
+        ] {
+            // Three blank lines move the text as far as the mark does.
+            let marked = parse(&format!("\u{feff}{md}"));
+            let moved = parse(&format!("\n\n\n{md}"));
+            assert_eq!(marked.blocks, moved.blocks, "{md:?}");
+            assert_eq!(marked.names, moved.names, "{md:?}");
+        }
     }
 
     #[test]

@@ -3,8 +3,9 @@
 
 use std::ops::Range;
 
+use ratatui::buffer::CellWidth;
+use ratatui::style::Style;
 use ratatui::text::Line;
-use unicode_width::UnicodeWidthChar;
 
 use crate::doc::{Block, BlockKind, Document, Inline};
 use crate::heading::SizedLine;
@@ -281,18 +282,19 @@ fn in_sized(line: &SizedLine, ignore: bool) -> Vec<Drawn> {
     out
 }
 
-/// The characters of one drawn line, by column.
+/// The characters of one drawn line, each with the columns of the cluster it
+/// is drawn in, such as an emoji and its skin tone.
 fn in_line(line: &Line, ignore: bool, row: usize) -> Vec<Drawn> {
     let mut out = Vec::new();
     let mut col: u16 = 0;
     for span in &line.spans {
-        for c in span.content.chars() {
-            let end = col.saturating_add(c.width().unwrap_or(0) as u16);
-            out.push(Drawn {
+        for cluster in span.styled_graphemes(Style::default()) {
+            let end = col.saturating_add(cluster.symbol.cell_width());
+            out.extend(cluster.symbol.chars().map(|c| Drawn {
                 c: fold(c, ignore),
                 row: row as u32,
                 cols: col..end,
-            });
+            }));
             col = end;
         }
     }
@@ -670,5 +672,15 @@ mod tests {
     #[test]
     fn columns_count_wide_characters_twice() {
         assert_eq!(found("日本 cat\n", "cat"), vec![at(0, 5..8)]);
+    }
+
+    #[test]
+    fn columns_count_an_emoji_of_several_characters_as_it_is_drawn() {
+        for emoji in ["⚠️", "👍🏽", "👨‍👩‍👧‍👦", "🇬🇧"] {
+            let md = format!("{emoji} cat\n");
+            assert_eq!(found(&md, "cat"), vec![at(0, 3..6)], "{emoji}");
+            assert_eq!(found(&md, emoji), vec![at(0, 0..2)], "{emoji}");
+        }
+        assert_eq!(found("👍🏽 cat\n", "👍"), vec![at(0, 0..2)]);
     }
 }

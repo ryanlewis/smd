@@ -5,10 +5,10 @@
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::doc::{Embed, InlineStyle, Link, embed, is_wiki, link_dest, typed_dashes, with_emoji};
-use crate::render::{LinkSpot, breaks_at, clusters};
+use crate::render::{LinkSpot, breaks_at, clusters, drawn_width};
 
 /// The longest word a column is widened to hold whole. A longer one, such as
 /// a URL, breaks.
@@ -132,7 +132,7 @@ impl Table {
     fn words(&self) -> Vec<usize> {
         self.per_column(|cell| {
             let text: String = cell.iter().map(|(t, _)| t.as_str()).collect();
-            let widest = text.split(breaks_at).map(UnicodeWidthStr::width).max();
+            let widest = text.split(breaks_at).map(drawn_width).max();
             widest.unwrap_or(0).min(WORD_CAP)
         })
     }
@@ -363,7 +363,7 @@ impl Table {
                 let mut spans = Vec::with_capacity(line.len());
                 for (span, link) in line {
                     let start = col;
-                    col += span.width() as u16;
+                    col += drawn_width(&span.content) as u16;
                     if let Some(i) = link {
                         let cells = &mut links[i].cells;
                         match cells.last_mut() {
@@ -539,7 +539,7 @@ fn break_point(word: &[(char, usize)], width: usize) -> (usize, bool) {
     let fit = loop {
         let end = take.min(word.len());
         let text: String = word[..end].iter().map(|(c, _)| *c).collect();
-        let mut pieces = clusters(&text).map(|piece| (piece.chars().count(), piece.width()));
+        let mut pieces = clusters(&text).map(|piece| (piece.chars().count(), drawn_width(piece)));
         // At least one character and those drawn with it, so a character
         // wider than the line still moves on.
         let (mut fit, mut used) = pieces.next().unwrap_or((0, 0));
@@ -587,7 +587,7 @@ fn wider_than(chars: &[(char, usize)], width: usize) -> bool {
 /// The columns `chars` take, measured as a whole so an emoji with U+FE0F
 /// after it counts two.
 fn chars_width(chars: &[(char, usize)]) -> usize {
-    chars.iter().map(|(c, _)| *c).collect::<String>().width()
+    drawn_width(&chars.iter().map(|(c, _)| *c).collect::<String>())
 }
 
 /// A table read from parser events, one at a time.
@@ -807,7 +807,7 @@ fn nest(depth: &mut u32, start: bool) -> bool {
 }
 
 fn text_width(cell: &[(String, InlineStyle)]) -> usize {
-    cell.iter().map(|(text, _)| text.width()).sum()
+    cell.iter().map(|(text, _)| drawn_width(text)).sum()
 }
 
 /// `text` with each space a line may break at made an ordinary space, so a
@@ -1281,7 +1281,7 @@ mod tests {
         let table = Table::parse(md);
         for avail in [8, 20, 30, 45, 60, 100] {
             for line in plain(&table, avail) {
-                assert!(line.width() <= avail, "{avail}: {line:?}");
+                assert!(drawn_width(&line) <= avail, "{avail}: {line:?}");
             }
         }
     }
@@ -1393,8 +1393,8 @@ mod tests {
                 &["path/to/", "some/", "very/", "long/", "file_", "name.txt"],
                 0,
             ),
-            // Lam and alef together are one column, so the rest fits.
-            ("لالالالالالا", 3, &["لال", "الا", "لالالا"], 2),
+            // Lam and alef, a column each.
+            ("لالالالالالا", 3, &["لال", "الا", "لال", "الا"], 3),
             ("a日b本c語d", 2, &["a", "日", "b", "本", "c", "語", "d"], 6),
         ];
         for &(word, width, lines, hard) in cases {

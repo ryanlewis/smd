@@ -7,7 +7,6 @@ use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::Line;
 
-use crate::doc::{Block, BlockKind, Document, Inline};
 use crate::heading::SizedLine;
 use crate::render::Layout;
 
@@ -57,13 +56,8 @@ impl Search {
     /// or changed in number, so the current one is the one `kept` names:
     /// the nth of the matches on the given rows, those of the block it was
     /// in, when it is still there.
-    pub fn refresh(
-        &mut self,
-        layout: &Layout,
-        doc: &Document,
-        kept: Option<(Range<usize>, usize)>,
-    ) {
-        self.matches = find(&self.term, layout, doc);
+    pub fn refresh(&mut self, layout: &Layout, kept: Option<(Range<usize>, usize)>) {
+        self.matches = find(&self.term, layout);
         self.current = kept.and_then(|(rows, nth)| {
             let i = self.matches.partition_point(|m| m.row < rows.start) + nth;
             self.matches
@@ -183,7 +177,7 @@ fn fold(c: char, ignore: bool) -> char {
 /// block drawn as an image are passed over, but a heading drawn as one
 /// matches on its first line by its text. Where the text wrapped, the lines
 /// are searched as one, with a space where the break dropped one.
-pub fn find(term: &str, layout: &Layout, doc: &Document) -> Vec<Match> {
+pub fn find(term: &str, layout: &Layout) -> Vec<Match> {
     if term.is_empty() {
         return Vec::new();
     }
@@ -209,7 +203,7 @@ pub fn find(term: &str, layout: &Layout, doc: &Document) -> Vec<Match> {
         {
             in_run(&std::mem::take(&mut run), &wanted, &mut out);
             if row == b.rows.start
-                && heading_text(&doc.blocks, &b.span).is_some_and(|text| {
+                && b.heading.as_ref().is_some_and(|text| {
                     let text: Vec<char> = text.chars().map(|c| fold(c, ignore)).collect();
                     text.windows(wanted.len()).any(|w| w == wanted)
                 })
@@ -328,32 +322,6 @@ fn in_run(run: &[Drawn], wanted: &[char], out: &mut Vec<Match>) {
     }
 }
 
-/// The text of the heading whose span is `span`, looking inside quotes,
-/// callouts, lists and the like.
-fn heading_text(blocks: &[Block], span: &Range<usize>) -> Option<String> {
-    blocks.iter().find_map(|b| match &b.kind {
-        BlockKind::Heading { content, .. } if b.span == *span => Some(
-            content
-                .iter()
-                .map(|i| match i {
-                    Inline::Text { text, .. } => text.as_str(),
-                    Inline::Break => " ",
-                })
-                .collect(),
-        ),
-        BlockKind::Quote(inner)
-        | BlockKind::Callout { blocks: inner, .. }
-        | BlockKind::Details { blocks: inner, .. } => heading_text(inner, span),
-        BlockKind::List { items, .. } => items
-            .iter()
-            .find_map(|item| heading_text(&item.blocks, span)),
-        BlockKind::Definition { definitions, .. } => definitions
-            .iter()
-            .find_map(|details| heading_text(details, span)),
-        _ => None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,7 +332,7 @@ mod tests {
     fn found(md: &str, term: &str) -> Vec<Match> {
         let doc = doc::parse(md);
         let layout = render(&doc, 40, &Images::new((8, 16)));
-        find(term, &layout, &doc)
+        find(term, &layout)
     }
 
     fn at(row: usize, cols: Range<u16>) -> Match {
@@ -398,10 +366,9 @@ mod tests {
             }],
             ..Layout::default()
         };
-        let doc = doc::parse("> ## Go 日\n");
-        assert_eq!(find("go", &layout, &doc), vec![at(0, 2..6)]);
-        assert_eq!(find("o 日", &layout, &doc), vec![at(0, 4..12)]);
-        assert_eq!(find("g o", &layout, &doc), vec![]);
+        assert_eq!(find("go", &layout), vec![at(0, 2..6)]);
+        assert_eq!(find("o 日", &layout), vec![at(0, 4..12)]);
+        assert_eq!(find("g o", &layout), vec![]);
     }
 
     /// The matches of `term` when the block that starts at the first `from`
@@ -420,7 +387,7 @@ mod tests {
             cols: 20,
             rows,
         });
-        find(term, &layout, &doc)
+        find(term, &layout)
     }
 
     #[test]

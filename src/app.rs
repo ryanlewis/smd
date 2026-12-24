@@ -777,7 +777,7 @@ impl View {
     /// still there.
     fn refresh_search(&mut self, kept: Option<(Anchor, usize)>) {
         let kept = kept.and_then(|(anchor, nth)| Some((self.block(&anchor)?.rows.clone(), nth)));
-        self.search.refresh(&self.layout, &self.doc, kept);
+        self.search.refresh(&self.layout, kept);
         if self.search.typing {
             self.prompt = Some(self.search.prompt());
         }
@@ -2689,6 +2689,32 @@ mod tests {
         let rows: Vec<usize> = v.search.matches.iter().map(|m| m.row).collect();
         assert_eq!(rows, [0, 8, 12]);
         v
+    }
+
+    #[test]
+    fn headings_in_an_embedded_note_are_found_as_text_and_as_images() {
+        let b = "# Weather\n\n> # Weather\n\n- # Weather\n\n<details open>\n\
+                 <summary>More</summary>\n\n# Weather\n\n</details>\n\n![[c]]\n\nweather\n";
+        let files = [("a.md", "![[b]]\n"), ("b.md", b), ("c.md", "# Weather\n")];
+        let (mut b, _dir) = browser("embed-search", &files);
+        let v = &mut b.view;
+        v.search.term = "weather".into();
+        v.refresh_search(None);
+        assert_eq!(v.search.matches.len(), 6);
+        // Without a font they stay text.
+        if v.layout.headings.is_empty() {
+            return;
+        }
+
+        crate::images::tests::settle(&mut v.images);
+        v.relayout(None);
+        let images = v.layout.blocks.iter().filter(|b| b.image.is_some());
+        let mut rows: Vec<usize> = images.map(|b| b.rows.start).collect();
+        assert_eq!(rows.len(), 5);
+        let last = |l: &Line| l.to_string().contains("weather");
+        rows.push(v.layout.lines.iter().position(last).unwrap());
+        let found: Vec<usize> = v.search.matches.iter().map(|m| m.row).collect();
+        assert_eq!(found, rows);
     }
 
     #[test]

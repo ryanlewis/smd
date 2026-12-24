@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::doc::{self, Inline, InlineStyle, Link};
+use crate::doc::{Inline, InlineStyle, Link};
 use crate::render::{LinkSpot, breaks_at, clusters, scripted};
 
 /// The longest word a column is widened to hold whole. A longer one, such as
@@ -71,11 +71,11 @@ pub struct Drawn {
 }
 
 impl Table {
-    pub fn parse(source: &str) -> Table {
-        let (mut aligns, rows) = doc::table_cells(source);
+    pub fn new(aligns: &[Alignment], rows: &[Vec<Vec<Inline>>]) -> Table {
+        let mut aligns = aligns.to_vec();
         let mut rows: Vec<Vec<Cell>> = rows
-            .into_iter()
-            .map(|row| row.into_iter().map(cell).collect())
+            .iter()
+            .map(|row| row.iter().map(|content| cell(content)).collect())
             .collect();
         // An alignment and a cell in every row for each column.
         let columns = aligns
@@ -93,11 +93,6 @@ impl Table {
             links,
             run_links,
         }
-    }
-
-    /// Whether no table was found in the source, so there is none to draw.
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
     }
 
     /// The table drawn in `avail` columns: as it is when it fits, with its
@@ -619,7 +614,7 @@ fn chars_width(chars: &[(char, usize)]) -> usize {
 
 /// A cell's inline content as runs, joined where their styles match, with
 /// no spaces at the ends of its lines and no break at its end.
-fn cell(content: Vec<Inline>) -> Cell {
+fn cell(content: &[Inline]) -> Cell {
     let mut cell = Cell::new();
     for inline in content {
         let Inline::Text { text, style } = inline else {
@@ -627,7 +622,7 @@ fn cell(content: Vec<Inline>) -> Cell {
             cell.push((BREAK.to_string(), InlineStyle::default()));
             continue;
         };
-        let (text, style) = scripted(&plain_spaces(&text), &style);
+        let (text, style) = scripted(&plain_spaces(text), style);
         let line_start = cell.last().is_none_or(|(text, _)| text == BREAK);
         let text = if line_start {
             text.trim_start_matches(' ')
@@ -743,6 +738,17 @@ fn padding(align: Alignment, extra: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::doc::{self, BlockKind};
+
+    impl Table {
+        /// The table that `source` is.
+        fn parse(source: &str) -> Table {
+            match &doc::parse(source).blocks[0].kind {
+                BlockKind::Table { aligns, rows } => Table::new(aligns, rows),
+                other => panic!("not a table: {other:?}"),
+            }
+        }
+    }
 
     fn plain(table: &Table, avail: usize) -> Vec<String> {
         let lines = table.lines(avail, |base, _| base).lines;
@@ -926,16 +932,6 @@ mod tests {
                 ],
             ]]
         );
-    }
-
-    #[test]
-    fn text_before_a_table_is_dropped() {
-        let table = Table::parse("<div>x</div>\n\n***\n\nsome\ntext $$y$$\n\n| a |\n|---|");
-        assert_eq!(table.aligns, vec![Alignment::None]);
-        assert_eq!(table.rows, vec![vec![cell("a")]]);
-        let empty = Table::parse("just\ntext");
-        assert_eq!(empty.aligns, vec![Alignment::None]);
-        assert!(empty.rows.is_empty());
     }
 
     #[test]

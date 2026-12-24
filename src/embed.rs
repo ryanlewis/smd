@@ -112,6 +112,11 @@ impl Embedder<'_> {
                         *wiki = false;
                     }
                 }
+                BlockKind::Table { rows, .. } => {
+                    for cell in rows.iter_mut().flatten() {
+                        self.rebase_links(cell, from);
+                    }
+                }
                 BlockKind::Quote(inner) => self.rebase(inner, from),
                 BlockKind::Callout {
                     callout: Callout { title: head, .. },
@@ -716,6 +721,36 @@ mod tests {
                 Inline::Break => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn links_in_a_table_in_an_embed_lead_where_they_do_from_its_note() {
+        let v = TempVault::new(
+            "embed-table",
+            &[
+                ("a.md", "![[sub/b]]\n\nx[^1]\n\n[^1]: Of a."),
+                (
+                    "sub/b.md",
+                    "| [h](c.md) | b |\n|---|---|\n| [docs][1] | y[^n] |\n\n\
+                     [1]: c.md\n\n[^n]: Of b.",
+                ),
+                ("sub/c.md", ""),
+            ],
+        );
+        let doc = v.open("a.md");
+        let sub = absolute(v.0.join("sub"));
+        let sub = sub.display();
+        let links = render(&doc, 40, &Images::new((8, 16))).links;
+        let dests: Vec<&str> = links.iter().map(|l| l.link.dest.as_str()).collect();
+        assert_eq!(
+            // After the link in the embed's title.
+            dests[1..4],
+            [
+                format!("{sub}/c.md"),
+                format!("{sub}/c.md"),
+                format!("{sub}/b.md#fn:1"),
+            ]
+        );
     }
 
     #[test]

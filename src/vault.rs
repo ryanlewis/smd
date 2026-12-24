@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::doc::{Block, BlockKind, Inline, Link, is_image, tidy_dest};
+use crate::doc::{Block, BlockKind, Document, Inline, Link, is_image, tidy_dest};
 use crate::html::{self, Piece};
 
 /// The most files indexed, so a file outside a vault in a huge folder does
@@ -306,7 +306,8 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
-/// A heading as a link's `#heading` is looked up.
+/// A heading, or the name of an HTML tag, as a link's `#heading` is looked up.
+#[derive(Default)]
 struct Heading<'a> {
     text: String,
     typed: &'a str,
@@ -318,16 +319,33 @@ struct Heading<'a> {
     nested: bool,
 }
 
-/// Where the heading that `wanted`, from a [`Target`], leads to starts in
-/// `source`, the note `blocks` were read from. The heading with that address
-/// on GitHub wins, then one whose text is `wanted`, then the first that
-/// matches loosely. For a wiki link the address comes last, as Obsidian has
-/// none. Headings inside quotes, lists and the like always count towards
-/// GitHub's numbers, but are found only when `nested` is set.
-pub fn find_heading(source: &str, blocks: &[Block], wanted: &str, nested: bool) -> Option<usize> {
+/// Where the heading that `wanted`, from a [`Target`], leads to starts in the
+/// source of `doc`. The heading with that address on GitHub wins, then one
+/// whose text is `wanted`, then the first that matches loosely. For a wiki
+/// link the address comes last, as Obsidian has none. The name of an HTML tag
+/// is an address too, and the first one drawn wins. Headings inside quotes,
+/// lists and the like always count towards GitHub's numbers, but they and
+/// names are found only when `nested` is set.
+pub fn find_heading(doc: &Document, wanted: &str, nested: bool) -> Option<usize> {
+    // Footnotes come last, as they are drawn, and start at the source's end.
+    let end = doc
+        .blocks
+        .partition_point(|b| b.span.start < doc.source.len());
+    let blocks: Vec<&Block> = doc.blocks.iter().collect();
     let mut all = Vec::new();
-    headings(source, blocks, false, &mut all);
+    headings(&doc.source, &blocks[..end], false, &mut all);
+    let in_body = all.len();
+    headings(&doc.source, &blocks[end..], false, &mut all);
     number(&mut all);
+    let mut notes = all.split_off(in_body);
+    all.extend(doc.names.iter().map(|(name, at)| Heading {
+        address: name.clone(),
+        at: *at,
+        nested: true,
+        ..Heading::default()
+    }));
+    all.sort_by_key(|h| h.at);
+    all.append(&mut notes);
     all.retain(|h| nested || !h.nested);
     let (wiki, wanted) = (wanted.starts_with('#'), wanted.trim_start_matches('#'));
     let lower = wanted.to_lowercase();
@@ -346,38 +364,23 @@ pub fn find_heading(source: &str, blocks: &[Block], wanted: &str, nested: bool) 
 }
 
 /// Add the headings in `blocks` to `out`, in order.
-fn headings<'a>(source: &'a str, blocks: &[Block], nested: bool, out: &mut Vec<Heading<'a>>) {
+fn headings<'a>(source: &'a str, blocks: &[&Block], nested: bool, out: &mut Vec<Heading<'a>>) {
     for b in blocks {
-        match &b.kind {
-            BlockKind::Heading { content, .. } => {
-                let text = content.iter().map(|i| match i {
-                    Inline::Text { text, .. } => text.as_str(),
-                    Inline::Break => " ",
-                });
-                let typed = source.get(b.span.clone()).unwrap_or("");
-                out.push(Heading {
-                    address: address(content, typed),
-                    text: text.collect(),
-                    typed,
-                    at: b.span.start,
-                    nested,
-                });
-            }
-            BlockKind::Quote(inner)
-            | BlockKind::Callout { blocks: inner, .. }
-            | BlockKind::Details { blocks: inner, .. } => headings(source, inner, true, out),
-            BlockKind::List { items, .. } => {
-                for item in items {
-                    headings(source, &item.blocks, true, out);
-                }
-            }
-            BlockKind::Definition { definitions, .. } => {
-                for details in definitions {
-                    headings(source, details, true, out);
-                }
-            }
-            _ => {}
+        if let BlockKind::Heading { content, .. } = &b.kind {
+            let text = content.iter().map(|i| match i {
+                Inline::Text { text, .. } => text.as_str(),
+                Inline::Break => " ",
+            });
+            let typed = source.get(b.span.clone()).unwrap_or("");
+            out.push(Heading {
+                address: address(content, typed),
+                text: text.collect(),
+                typed,
+                at: b.span.start,
+                nested,
+            });
         }
+        headings(source, &b.inner(), true, out);
     }
 }
 
@@ -1033,13 +1036,13 @@ mod tests {
 
     /// The line of the heading in `md` that `#wanted` leads to.
     fn found<'a>(md: &'a str, wanted: &str) -> Option<&'a str> {
-        let at = find_heading(md, &crate::doc::parse(md).blocks, wanted, true)?;
+        let at = find_heading(&crate::doc::parse(md), wanted, true)?;
         md[at..].lines().next()
     }
 
     /// The number of the heading in `md` that `#wanted` leads to, from 1.
     fn nth(md: &str, wanted: &str) -> Option<usize> {
-        let at = find_heading(md, &crate::doc::parse(md).blocks, wanted, true)?;
+        let at = find_heading(&crate::doc::parse(md), wanted, true)?;
         Some(md[..at].matches("# ").count() + 1)
     }
 
@@ -1092,7 +1095,8 @@ mod tests {
         let of = |heading: &str| {
             let mut all = Vec::new();
             let md = format!("# {heading}\n");
-            headings(&md, &crate::doc::parse(&md).blocks, false, &mut all);
+            let doc = crate::doc::parse(&md);
+            headings(&md, &[&doc.blocks[0]], false, &mut all);
             all.remove(0).address
         };
         assert_eq!(of("Foo & Bar"), "foo--bar");

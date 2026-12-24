@@ -1073,9 +1073,9 @@ pub fn svg_fonts() -> &'static Arc<Database> {
     })
 }
 
-/// A JPEG in the colours the decoder gives, refused before it is decoded
-/// if its header claims more than `max_pixels`, as the decoder makes room
-/// for every pixel the header claims.
+/// A JPEG in the colours the decoder gives, upright. It is refused before it
+/// is decoded if its header claims more than `max_pixels`, as the decoder
+/// makes room for every pixel the header claims.
 fn jpeg(data: &[u8], max_pixels: usize) -> Result<Png, String> {
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     let mut decoder = zune_jpeg::JpegDecoder::new(io::Cursor::new(data));
@@ -1093,8 +1093,94 @@ fn jpeg(data: &[u8], max_pixels: usize) -> Result<Png, String> {
         Some(ColorSpace::LumaA) => png::ColorType::GrayscaleAlpha,
         _ => return Err("JPEG colours not supported".into()),
     };
-    let data = raster::encode(info.width.into(), info.height.into(), color, &pixels)?;
+    let turn = exif(data).and_then(orientation);
+    let size = (info.width.into(), info.height.into());
+    let (pixels, (width, height)) = upright(pixels, size, color.samples(), turn.unwrap_or(1));
+    let data = raster::encode(width as u32, height as u32, color, &pixels)?;
     Png::new(data)
+}
+
+/// The first EXIF data in a JPEG. The decoder gives the last, which may be an
+/// old copy, or the end of data too long for one segment.
+fn exif(jpeg: &[u8]) -> Option<&[u8]> {
+    let mut rest = jpeg.get(2..)?;
+    // Up to the pixels, each segment is a marker and then its length, which
+    // counts itself.
+    while let [0xff, marker, after @ ..] = rest
+        && *marker != 0xda
+    {
+        if *marker == 0xff {
+            // Any number of these may come before a marker.
+            rest = &rest[1..];
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes(*after.first_chunk()?));
+        let segment = after.get(2..len)?;
+        if *marker == 0xe1
+            && let Some(exif) = segment.strip_prefix(b"Exif\0\0")
+            && (exif.starts_with(b"MM\0*") || exif.starts_with(b"II*\0"))
+        {
+            return Some(exif);
+        }
+        rest = &after[len..];
+    }
+    None
+}
+
+/// The orientation in a JPEG's EXIF data, from 1 to 8, which says how to turn
+/// the picture. `None` when there is none or it makes no sense.
+fn orientation(exif: &[u8]) -> Option<u8> {
+    let big = exif.starts_with(b"MM");
+    let number = |bytes: &[u8]| {
+        let add = |n: usize, b: &u8| n << 8 | usize::from(*b);
+        if big {
+            bytes.iter().fold(0, add)
+        } else {
+            bytes.iter().rev().fold(0, add)
+        }
+    };
+    // The tags are in a table: how many there are, then 12 bytes for each,
+    // which are its name, its type, how many values it has and the value.
+    let table = exif.get(number(exif.get(4..8)?)..)?;
+    let (count, tags) = table.split_at_checked(2)?;
+    let mut tags = tags.as_chunks::<12>().0.iter().take(number(count));
+    let tag = tags.find(|tag| number(&tag[..2]) == 0x0112)?;
+    let short = number(&tag[2..4]) == 3;
+    let value = number(&tag[8..10]);
+    (short && (1..=8).contains(&value)).then_some(value as u8)
+}
+
+/// The pixels of a picture `width` by `height`, of `samples` bytes each,
+/// turned to stand upright from an EXIF `orientation`, and its new size.
+fn upright(
+    pixels: Vec<u8>,
+    (width, height): (usize, usize),
+    samples: usize,
+    orientation: u8,
+) -> (Vec<u8>, (usize, usize)) {
+    if orientation == 1 {
+        return (pixels, (width, height));
+    }
+    // Rows and columns change places, and then either may be reversed.
+    let swapped = orientation >= 5;
+    let from_right = matches!(orientation, 2 | 3 | 7 | 8);
+    let from_bottom = matches!(orientation, 3 | 4 | 6 | 7);
+    let size = if swapped {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut out = Vec::with_capacity(pixels.len());
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let (x, y) = if swapped { (y, x) } else { (x, y) };
+            let x = if from_right { width - 1 - x } else { x };
+            let y = if from_bottom { height - 1 - y } else { y };
+            let at = (y * width + x) * samples;
+            out.extend_from_slice(&pixels[at..at + samples]);
+        }
+    }
+    (out, size)
 }
 
 /// A JPEG's width and height, from its header.
@@ -1696,6 +1782,143 @@ pub mod tests {
         assert_eq!((png.width, png.height), (5, 3));
         let [r, g, b] = pixel_rgb(&png);
         assert!(r > 150 && g < 80 && b < 80, "{r} {g} {b}");
+    }
+
+    /// EXIF data whose only tag is `orientation`, in either byte order.
+    fn exif_saying(orientation: u8, big: bool) -> Vec<u8> {
+        let numbers: [&[u8]; 6] = [
+            &[42, 0],
+            &[8, 0, 0, 0],
+            &[1, 0],
+            &[0x12, 1],
+            &[3, 0],
+            &[1, 0, 0, 0],
+        ];
+        let mut data = if big { b"MM".to_vec() } else { b"II".to_vec() };
+        for number in numbers.into_iter().chain([&[orientation, 0][..]]) {
+            let mut number = number.to_vec();
+            if big {
+                number.reverse();
+            }
+            data.extend(number);
+        }
+        // The rest of the value, and no more tags.
+        data.extend([0; 6]);
+        data
+    }
+
+    /// The 5 by 3 JPEG with a block of EXIF data for each of `exif`, before
+    /// its own.
+    fn jpeg_with(exif: &[&[u8]]) -> Vec<u8> {
+        let jpeg = include_bytes!("../tests/fixtures/red-5x3.jpg");
+        let mut data = jpeg[..2].to_vec();
+        for exif in exif {
+            let len = (2 + 6 + exif.len() as u16).to_be_bytes();
+            data.extend([&b"\xff\xe1"[..], &len, b"Exif\0\0", *exif].concat());
+        }
+        data.extend(&jpeg[2..]);
+        data
+    }
+
+    #[test]
+    fn a_jpeg_is_turned_as_its_exif_says() {
+        for big in [false, true] {
+            for orientation in 0..=9 {
+                let data = jpeg_with(&[&exif_saying(orientation, big)]);
+                let size = if (5..=8).contains(&orientation) {
+                    (3, 5)
+                } else {
+                    (5, 3)
+                };
+                for png in [load_bytes("turned.jpg", &data), decode_remote(data.clone())] {
+                    let png = png.unwrap();
+                    assert_eq!((png.width, png.height), size, "{orientation} {big}");
+                    assert!(pixel_rgb(&png)[0] > 150, "{orientation} {big}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_exif_data_of_a_jpeg_says_how_to_turn_it() {
+        let (stored, turned) = (exif_saying(1, false), exif_saying(6, true));
+        let rest = b"the rest of a long block";
+        for (exif, size) in [
+            ([stored.as_slice(), &turned], (5, 3)),
+            ([&turned, &stored], (3, 5)),
+            ([&turned, rest], (3, 5)),
+            ([rest, &turned], (3, 5)),
+        ] {
+            let png = decode_remote(jpeg_with(&exif)).unwrap();
+            assert_eq!((png.width, png.height), size, "{exif:?}");
+        }
+    }
+
+    #[test]
+    fn a_broken_segment_ends_the_search_for_exif_data() {
+        let turned = exif_saying(6, false);
+        let good = jpeg_with(&[&turned]);
+        assert_eq!(exif(&good), Some(turned.as_slice()));
+        let end = 2 + 4 + 6 + turned.len();
+        for cut in 0..end {
+            assert_eq!(exif(&good[..cut]), None, "{cut}");
+        }
+        // Lengths of nothing, less than their own two bytes, and too much.
+        for len in [[0, 0], [0, 1], [0xff, 0xff]] {
+            let before = [b"\xff\xd8\xff\xe0", &len[..], &good[2..]].concat();
+            assert_eq!(exif(&before), None, "{len:?}");
+        }
+        // Bytes that fill up the space before a marker.
+        let filled = [b"\xff\xd8\xff\xff", &good[2..]].concat();
+        assert_eq!(exif(&filled), Some(turned.as_slice()));
+    }
+
+    #[test]
+    fn each_orientation_is_turned_upright() {
+        for (orientation, rows) in [
+            (1, "abc def"),
+            (2, "cba fed"),
+            (3, "fed cba"),
+            (4, "def abc"),
+            (5, "ad be cf"),
+            (6, "da eb fc"),
+            (7, "fc eb da"),
+            (8, "cf be ad"),
+        ] {
+            // Two bytes for each pixel, which stay together.
+            let double = |s: &str| s.bytes().flat_map(|b| [b, b + 1]).collect::<Vec<_>>();
+            let (pixels, (width, _)) = upright(double("abcdef"), (3, 2), 2, orientation);
+            let turned: Vec<_> = pixels.chunks(width * 2).map(<[u8]>::to_vec).collect();
+            let wanted: Vec<_> = rows.split(' ').map(double).collect();
+            assert_eq!(turned, wanted, "{orientation}");
+        }
+    }
+
+    #[test]
+    fn broken_exif_leaves_a_jpeg_as_it_is() {
+        let good = exif_saying(6, false);
+        assert_eq!(orientation(&good), Some(6));
+        for cut in 0..20 {
+            assert_eq!(orientation(&good[..cut]), None, "{cut}");
+            assert!(
+                load_bytes("broken.jpg", &jpeg_with(&[&good[..cut]])).is_ok(),
+                "{cut}"
+            );
+        }
+        // Whatever a byte says, nothing outside the data is read.
+        for at in 0..good.len() {
+            for byte in 0..=u8::MAX {
+                let mut bad = good.clone();
+                bad[at] = byte;
+                orientation(&bad);
+            }
+        }
+        // Another type, and a table past the end.
+        for (at, bytes) in [(12, [4, 0].as_slice()), (4, &[0xff; 4])] {
+            let mut bad = good.clone();
+            bad[at..at + bytes.len()].copy_from_slice(bytes);
+            assert_eq!(orientation(&bad), None);
+        }
     }
 
     /// The first pixel of an RGB PNG.

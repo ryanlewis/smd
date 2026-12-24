@@ -757,11 +757,7 @@ fn load(path: &Path) -> Result<Png, String> {
     let before = stamp(path);
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let written = whole(&data) && stamp(path) == before;
-    let named = |ext: &str| {
-        path.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-    };
-    let mut png = if named("svg") || named("svgz") {
+    let mut png = if svg::is_svg(path) {
         svg(&data, Hrefs::Beside(path.parent()))?
     } else {
         raster_image(data)?

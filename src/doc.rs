@@ -2331,22 +2331,23 @@ fn code_block(lang: Option<String>, code: String) -> BlockKind {
 }
 
 /// A table's markdown without the quote markers or list indent that sit in
-/// front of every line after the first, and with plain line endings.
+/// front of every line after the first, and with plain line endings. It is
+/// read again on its own, so its first line, which may follow a task's
+/// checkbox, starts with a `|`: without one, `- a | b` would be a list.
 fn table_source(source: &str, range: Range<usize>) -> String {
-    let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
-    let column = source[line_start..range.start].chars().count();
     let mut lines = source[range].trim_end().lines();
-    let mut out = lines.next().unwrap_or("").to_string();
+    // The white space the parser skips: any other is a cell's text.
+    let first = lines.next().unwrap_or("");
+    let first = first.trim_start_matches([' ', '\t', '\u{b}', '\u{c}']);
+    let mut out = String::new();
+    if !first.starts_with('|') {
+        out.push('|');
+    }
+    out.push_str(first);
     for line in lines {
-        let mut rest = line;
-        for _ in 0..column {
-            match rest.strip_prefix([' ', '\t', '>']) {
-                Some(r) => rest = r,
-                None => break,
-            }
-        }
         out.push('\n');
-        out.push_str(rest);
+        // No row starts with these: a quote or code would end the table.
+        out.push_str(line.trim_start_matches([' ', '\t', '>']));
     }
     out
 }
@@ -2794,6 +2795,48 @@ mod tests {
         };
         assert_eq!(figure("> | a |\n> |---|\n> | 1 |\n"), table);
         assert_eq!(figure("- | a |\n  |---|\n  | 1 |\n"), table);
+    }
+
+    /// The lines `md` is drawn as.
+    fn drawn(md: &str) -> Vec<String> {
+        let layout = crate::render::render(&parse(md), 40, &crate::images::Images::text());
+        layout.lines.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_table_after_a_checkbox_can_start_like_another_block() {
+        for start in ["-", "1.", "#", ">"] {
+            let lines = drawn(&format!("- [x] {start} a | b\n  --|--\n  1 | 2\n"));
+            assert_eq!(lines.len(), 5, "{lines:?}");
+            assert!(
+                lines[1].contains(&format!("│ {start} a │ b │")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_can_follow_a_page_break() {
+        let want = drawn("| a | b |\n|---|---|\n");
+        assert_eq!(drawn("\u{c}| a | b |\n|---|---|\n"), want);
+    }
+
+    #[test]
+    fn a_table_can_start_with_a_cell_of_wide_spaces() {
+        let lines = drawn("> \u{3000}|a|b\n> -|-|-\n");
+        assert!(lines[1].contains("│ a │ b │"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_table_in_a_quote_can_have_uneven_markers() {
+        let want = drawn("> a | b\n> --|--\n> 1 | 2\n");
+        assert_eq!(want.len(), 5, "{want:?}");
+        for md in [
+            ">a | b\n >--|--\n> 1 | 2\n",
+            ">a | b\n>    --|--\n   >   1 | 2\n",
+        ] {
+            assert_eq!(drawn(md), want, "{md:?}");
+        }
     }
 
     #[test]

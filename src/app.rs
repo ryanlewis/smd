@@ -120,6 +120,7 @@ pub enum Go {
 
 /// The block at the top of the view, found again after the document is laid
 /// out anew so the view stays on the same content.
+#[derive(Clone)]
 struct Anchor {
     /// Where the block starts in the source.
     start: usize,
@@ -128,6 +129,9 @@ struct Anchor {
     rank: usize,
     /// The top line's offset from the block's first line.
     offset: isize,
+    /// Where the block's lines start before they are wrapped, as `unwrapped`
+    /// gives them.
+    lines: Vec<usize>,
 }
 
 impl Anchor {
@@ -328,7 +332,18 @@ impl View {
             start,
             rank,
             offset,
+            lines: self.unwrapped(&blocks[index].rows),
         }
+    }
+
+    /// How far into `rows` each line starts, passing over those that carry on
+    /// a wrapped line, and then the number of rows.
+    fn unwrapped(&self, rows: &std::ops::Range<usize>) -> Vec<usize> {
+        let joins = &self.layout.joins;
+        let carries_on = |i: &usize| joins.binary_search_by_key(&(rows.start + i), |j| j.row);
+        let starts = (1..rows.len()).filter(|i| carries_on(i).is_err());
+        let first = std::iter::once(0);
+        first.chain(starts).chain([rows.len()]).collect()
     }
 
     /// The block `anchor` names in the layout.
@@ -381,6 +396,27 @@ impl View {
         Some(b.rows.start.saturating_add_signed(anchor.offset.min(last)))
     }
 
+    /// `find` in a layout at another width, where lines wrap to another number
+    /// of rows: the row as far through the same line, to the nearest one. A
+    /// block that is not the same lines, such as a table drawn as cards, is
+    /// taken as one line.
+    fn find_rewrapped(&self, mut anchor: Anchor) -> Option<usize> {
+        if anchor.offset > 0 {
+            let at = anchor.offset as usize;
+            let old = &anchor.lines;
+            let new = self.unwrapped(&self.block(&anchor)?.rows);
+            let (from, to) = if old.len() == new.len() {
+                let i = old.partition_point(|&start| start <= at) - 1;
+                (old[i]..old[i + 1], new[i]..new[i + 1])
+            } else {
+                (0..old[old.len() - 1], 0..new[new.len() - 1])
+            };
+            let row = ((at - from.start) * to.len() + from.len() / 2) / from.len();
+            anchor.offset = (to.start + row.min(to.len().saturating_sub(1))) as isize;
+        }
+        self.find(&anchor)
+    }
+
     /// Take in images that became ready. Returns true when the view changed.
     pub fn receive_images(&mut self) -> bool {
         if !self.images.receive() {
@@ -414,16 +450,17 @@ impl View {
         self.notice = notice;
     }
 
-    /// Lay the document out again when the size changes, keeping roughly the
-    /// same part of it in view, and the current match when it was in view.
+    /// Lay the document out again when the size changes, keeping the block at
+    /// the top of the view in place, and the current match when it was in view.
     fn resize(&mut self, width: u16, height: u16) {
         let seen = (width, height) != (self.width, self.height) && self.current_seen();
         if width != self.width {
-            let kept = self.current_match();
+            let (anchor, kept) = (self.anchor(), self.current_match());
             let old_len = self.layout.lines.len().max(1);
             self.width = width;
             self.lay_out(kept);
-            self.scroll = self.scroll * self.layout.lines.len() / old_len;
+            let row = anchor.and_then(|a| self.find_rewrapped(a));
+            self.scroll = row.unwrap_or(self.scroll * self.layout.lines.len() / old_len);
         }
         self.height = height;
         self.settle(seen);
@@ -1038,7 +1075,11 @@ struct Visited {
     /// It was read from stdin, so it cannot be read again.
     piped: bool,
     doc: Rc<Document>,
+    /// The top line and the width it was laid out for.
     scroll: usize,
+    width: u16,
+    /// The block at the top, to find the line at another width.
+    anchor: Option<Anchor>,
     selected: Option<Stop>,
     flipped: HashSet<usize>,
 }
@@ -1417,6 +1458,8 @@ impl Browser {
             piped: self.piped,
             doc: Rc::clone(&self.view.doc),
             scroll: self.view.scroll,
+            width: self.view.width,
+            anchor: self.view.anchor(),
             selected: self.view.selected,
             flipped: self.view.flipped.clone(),
         }
@@ -1443,8 +1486,13 @@ impl Browser {
         self.view.scroll = visited.scroll;
         self.view.selected = visited.selected;
         self.view.relayout(None);
+        let anchor = visited.anchor.clone();
+        let row = anchor
+            .filter(|_| visited.width != self.view.width)
+            .and_then(|a| a.moved(&visited.doc.source, &self.view.doc.source))
+            .and_then(|a| self.view.find_rewrapped(a));
         // The place gone back to stays put rather than the current match.
-        self.view.scroll = visited.scroll.min(self.view.max_scroll());
+        self.view.scroll = row.unwrap_or(visited.scroll).min(self.view.max_scroll());
         true
     }
 
@@ -3587,18 +3635,215 @@ mod tests {
         assert!(top(&v).ends_with("Inside"), "{:?}", top(&v));
     }
 
+    /// `n` paragraphs of `words` words after their number, `P0` and on.
+    fn long_paragraphs(n: usize, words: usize) -> String {
+        (0..n)
+            .map(|i| format!("P{i}{}\n\n", " word".repeat(words)))
+            .collect()
+    }
+
+    /// Put the first line holding `text` at the top of the view.
+    fn scroll_to(v: &mut View, text: &str) {
+        let lines = &v.layout.lines;
+        let row = lines.iter().position(|l| l.to_string().contains(text));
+        v.scroll = row.expect("text is in the note");
+    }
+
     #[test]
-    fn a_resize_keeps_the_view_as_far_through_the_note() {
-        let md: String = (0..20).map(|n| format!("line {n} goes on\n\n")).collect();
+    fn a_resize_keeps_the_block_at_the_top() {
+        // The paragraphs wrap to other heights and the list does not, so the
+        // list is a different part of the way through the note at each width.
+        let items: String = (0..300).map(|i| format!("- item {i}\n")).collect();
+        let md = long_paragraphs(100, 120) + &items;
         let mut v = new_view(&md);
-        v.resize(10, 5);
-        // Each paragraph is two lines at 10 columns and one at 40, with a
-        // blank line between them.
-        assert_eq!(v.layout.lines.len(), 59);
-        v.scroll = 30;
+        v.resize(40, 20);
+        scroll_to(&mut v, "item 100");
+        for width in [41, 60, 200, 80, 20, 40] {
+            v.resize(width, 20);
+            assert_eq!(top(&v), "• item 100", "at width {width}");
+        }
+        // The blank line above a block stays above it.
+        v.scroll -= 101;
+        assert_eq!(top(&v), "");
+        v.resize(80, 20);
+        assert_eq!(top(&v), "");
+        assert_eq!(v.layout.lines[v.scroll + 1].to_string(), "• item 0");
+    }
+
+    #[test]
+    fn a_resize_keeps_the_place_in_a_tall_block() {
+        let words: String = (100..500).map(|i| format!("w{i} ")).collect();
+        let md = format!("{}{words}\n\n{}", paragraphs(9), paragraphs(30));
+        let mut v = new_view(&md);
         v.resize(40, 5);
-        assert_eq!(v.layout.lines.len(), 39);
-        assert_eq!(v.scroll, 30 * 39 / 59);
+        scroll_to(&mut v, "w300");
+        // Eight words fit on a line at 40 columns, four at 20 and 16 at 80.
+        for (width, off) in [(20, 8), (80, 16), (40, 16), (41, 16)] {
+            v.resize(width, 5);
+            let word: usize = top(&v)[1..4].parse().unwrap();
+            assert!(word.abs_diff(300) <= off, "w{word} at width {width}");
+        }
+    }
+
+    #[test]
+    fn a_resize_keeps_the_line_at_the_top_in_a_code_block() {
+        // The first line wraps to many rows and the others do not.
+        let short: String = (0..100).map(|i| format!("short {i}\n")).collect();
+        let code = format!("```\n{}\n{short}```\n\n", "x".repeat(2000));
+        let mut v = new_view(&(code + &paragraphs(20)));
+        v.resize(40, 10);
+        scroll_to(&mut v, "short 10");
+        for width in [200, 80, 40, 41] {
+            v.resize(width, 10);
+            assert_eq!(top(&v).trim(), "short 10", "at width {width}");
+        }
+    }
+
+    #[test]
+    fn a_resize_keeps_the_place_in_a_table_that_turns_into_a_grid() {
+        let rows: String = (0..60)
+            .map(|i| format!("| r{i} | bbbb | cccc | dddd |\n"))
+            .collect();
+        let md = format!("| aaaa | bbbb | cccc | dddd |\n|-|-|-|-|\n{rows}");
+        let mut v = new_view(&md);
+        v.resize(12, 6);
+        let cards = v.layout.lines.len();
+        scroll_to(&mut v, "r30");
+        v.resize(60, 6);
+        assert!(v.layout.lines.len() < cards / 2, "drawn as a grid");
+        let scroll = v.scroll;
+        scroll_to(&mut v, "r30");
+        assert!(scroll.abs_diff(v.scroll) <= 3, "{scroll} for {}", v.scroll);
+    }
+
+    #[test]
+    fn back_and_forward_return_to_the_block_at_the_top_after_a_resize() {
+        let a = format!("[b](b.md)\n\n{}", long_paragraphs(60, 30));
+        let b = long_paragraphs(80, 50);
+        for width in [90, 15] {
+            let (mut b, dir) = browser("back-resized", &[("a.md", &a), ("b.md", &b)]);
+            scroll_to(&mut b.view, "P30");
+            b.go(Go::Follow(Link::from("b.md")));
+            scroll_to(&mut b.view, "P50");
+            b.view.resize(width, 6);
+            b.back();
+            assert_eq!(b.path, dir.join("a.md"));
+            assert!(top(&b.view).starts_with("P30"), "{}", top(&b.view));
+            b.view.resize(30, 6);
+            b.forward();
+            assert_eq!(b.path, dir.join("b.md"));
+            assert!(top(&b.view).starts_with("P50"), "{}", top(&b.view));
+        }
+    }
+
+    #[test]
+    fn back_after_a_resize_finds_a_block_moved_by_an_edit_above_it() {
+        let a = format!("[b](b.md)\n\n{}", long_paragraphs(20, 30));
+        let (mut b, _dir) = browser("back-edited", &[("a.md", &a), ("b.md", "b\n")]);
+        let path = b.path.clone();
+        scroll_to(&mut b.view, "P9");
+        b.go(Go::Follow(Link::from("b.md")));
+        std::fs::write(&path, format!("new\n\n{a}")).unwrap();
+        b.view.resize(60, 6);
+        b.back();
+        assert!(top(&b.view).starts_with("P9"), "{}", top(&b.view));
+    }
+
+    #[test]
+    fn back_goes_to_the_same_lines_at_the_same_width() {
+        let words = "one two three four five six seven eight nine ten";
+        let a = format!("{words}\n\nneedle [b](b.md)\n\n{}", paragraphs(10));
+        let (mut b, _dir) = browser("back-same-lines", &[("a.md", &a), ("b.md", "b\n")]);
+        // Moved by a resize to keep a match in view.
+        b.view.resize(40, 5);
+        on_match(&mut b.view, "needle", 0);
+        b.view.resize(10, 5);
+        assert_eq!(b.view.scroll, 3);
+        b.help();
+        b.back();
+        assert_eq!(b.view.scroll, 3);
+        // Left at the end, once the window is shorter.
+        b.view.act(Action::Bottom);
+        b.view.resize(10, 3);
+        let scroll = b.view.scroll;
+        b.help();
+        b.back();
+        assert_eq!(b.view.scroll, scroll);
+        // The block at the top is edited meanwhile, and then the window is
+        // made wider: only the edit is different.
+        scroll_to(&mut b.view, "line 5");
+        let scroll = b.view.scroll;
+        b.go(Go::Follow(Link::from("b.md")));
+        std::fs::write(&b.history[0].path, a.replace("line 5", "changed")).unwrap();
+        b.back();
+        assert_eq!((b.view.scroll, top(&b.view)), (scroll, "changed".into()));
+        b.view.resize(12, 3);
+        assert_eq!(top(&b.view), "changed");
+    }
+
+    #[test]
+    fn a_match_low_in_view_after_back_stays_in_view_when_narrower() {
+        let md = format!(
+            "[down](#later)\n\n{}needle\n\n{}## Later\n\n{}",
+            long_paragraphs(2, 14),
+            paragraphs(9),
+            paragraphs(9)
+        );
+        let (mut b, _dir) = browser("back-match", &[("a.md", &md)]);
+        b.view.resize(40, 9);
+        on_match(&mut b.view, "needle", 0);
+        b.view.scroll = 1;
+        assert!(b.view.current_seen());
+        b.jump_here("later");
+        assert!(!b.view.current_seen());
+        b.back();
+        assert_eq!(b.view.scroll, 1);
+        b.view.resize(10, 9);
+        assert!(b.view.current_seen());
+    }
+
+    #[test]
+    fn a_change_of_height_or_one_column_does_not_move_the_view() {
+        // Left at the end and made shorter, the view is not at the end any
+        // more, whatever is added there.
+        let md = paragraphs(50);
+        let mut v = new_view(&md);
+        v.resize(20, 40);
+        v.act(Action::Bottom);
+        let scroll = v.scroll;
+        v.resize(20, 10);
+        v.reload(parse(&format!("{md}more\n")));
+        v.resize(20, 9);
+        assert_eq!(v.scroll, scroll);
+        // A line gone to near the end stays in view.
+        v.resize(20, 40);
+        v.act_counted(Action::Bottom, Some(65));
+        v.resize(20, 10);
+        assert!(v.in_view().contains(&64), "{:?}", v.in_view());
+        // Moved to keep a match in view, it stays there without the match.
+        v.scroll = 40;
+        on_match(&mut v, "line 24", 0);
+        v.resize(20, 5);
+        let scroll = v.scroll;
+        assert!(v.current_seen() && scroll > 40);
+        v.clear_search();
+        v.resize(21, 5);
+        assert_eq!(v.scroll, scroll);
+    }
+
+    #[test]
+    fn a_search_from_the_end_in_a_pane_of_one_row_finds_the_last_match() {
+        let md = format!("foo\n\n{}foo\n", paragraphs(9));
+        let (mut b, _dir) = browser("one-row", &[("a.md", &md)]);
+        // The toolbar takes the other row.
+        let mut terminal = Terminal::new(TestBackend::new(30, 2)).unwrap();
+        for key in "G/foo".chars() {
+            terminal.draw(|f| b.draw(f)).unwrap();
+            enter(&mut b, KeyCode::Char(key));
+        }
+        terminal.draw(|f| b.draw(f)).unwrap();
+        enter(&mut b, KeyCode::Enter);
+        assert_eq!(b.view.search.current, Some(1));
     }
 
     #[test]

@@ -125,7 +125,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_leftover_that_cannot_be_emptied_is_not_used() {
         use std::os::unix::fs::PermissionsExt;

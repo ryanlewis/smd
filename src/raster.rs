@@ -166,7 +166,6 @@ pub fn emoji() -> Option<&'static Emoji> {
 
 /// The file at `path`, mapped into memory for the rest of the run. Apple's
 /// emoji font is about 200 MB, and a heading reads a few of its images.
-#[cfg(unix)]
 fn map(path: &str) -> Option<&'static [u8]> {
     use std::os::fd::AsRawFd;
 
@@ -193,11 +192,6 @@ fn map(path: &str) -> Option<&'static [u8]> {
     }
     // SAFETY: the mapping is `len` readable bytes and is never unmapped.
     Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
-}
-
-#[cfg(not(unix))]
-fn map(path: &str) -> Option<&'static [u8]> {
-    Some(std::fs::read(path).ok()?.leak())
 }
 
 impl Emoji {
@@ -745,7 +739,6 @@ pub(crate) mod tests {
         assert_eq!(pixels_of(&bitmap), [[50, 50, 50, 0], [60, 60, 60, 255]]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn map_reads_a_whole_file_and_refuses_an_empty_or_missing_one() {
         let dir = crate::testdir::TempDir::new("raster-map");

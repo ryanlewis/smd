@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::num::NonZeroU16;
-#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1659,10 +1658,8 @@ pub const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
 /// changes. Images are deleted from the terminal however it ends.
 pub fn run(terminal: &mut DefaultTerminal, mut browser: Browser) -> io::Result<()> {
     let mut live = Live {
-        #[cfg(unix)]
         keys: key_terminal(),
     };
-    #[cfg(unix)]
     if let Some(keys) = live.keys.as_ref().and_then(|keys| keys.try_clone().ok()) {
         let _ = std::thread::Builder::new()
             .name("hangup".into())
@@ -1698,7 +1695,6 @@ pub fn stop_signal() -> Option<i32> {
 
 /// End smd by `signal`, as it would have ended without the handler, so
 /// whoever sent it sees the usual exit status.
-#[cfg(unix)]
 pub fn raise(signal: i32) {
     // SAFETY: sets the default action and raises a signal; no memory is
     // touched.
@@ -1707,9 +1703,6 @@ pub fn raise(signal: i32) {
         libc::raise(signal);
     }
 }
-
-#[cfg(not(unix))]
-pub fn raise(_: i32) {}
 
 /// True until smd starts to set the terminal up. Until then a signal ends
 /// smd at once, as nothing needs restoring.
@@ -1727,7 +1720,6 @@ static WAKE: AtomicI32 = AtomicI32::new(-1);
 static OBJECTS: Mutex<Vec<images::Uploaded>> = Mutex::new(Vec::new());
 
 /// The signals that stop smd.
-#[cfg(unix)]
 const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
 
 /// How long the terminal may go without taking any output, after a stop
@@ -1770,7 +1762,6 @@ fn remove_objects() {
 /// for piped stdin. A signal smd was started with ignored, as SIGHUP under
 /// `nohup`, stays ignored. Until `stop_later`, a signal ends smd at once,
 /// after clearing the stdin hint if it shows.
-#[cfg(unix)]
 pub fn stop_on_signals() {
     for signal in STOP_SIGNALS {
         if !ignored(signal) {
@@ -1779,15 +1770,11 @@ pub fn stop_on_signals() {
     }
 }
 
-#[cfg(not(unix))]
-pub fn stop_on_signals() {}
-
 /// From now on a stop signal ends the run loop rather than smd at once. A
 /// second one has the thread in `make_sure_smd_ends` remove the shared
 /// memory objects and end smd without waiting, and a third ends smd with
 /// SIGKILL, in case even that is stuck. SIGINT is handled too: Ctrl-C is a
 /// key while the terminal is raw, so it comes only from `kill`.
-#[cfg(unix)]
 pub fn stop_later() {
     // Without the thread, a second signal ends smd at once, as the default.
     let once = !start_stop_thread();
@@ -1800,14 +1787,8 @@ pub fn stop_later() {
     }
 }
 
-#[cfg(not(unix))]
-pub fn stop_later() {
-    AT_ONCE.store(false, Ordering::Relaxed);
-}
-
 /// Only loads and stores atomics and calls `write` and `raise`, which are
 /// safe in a signal handler.
-#[cfg(unix)]
 extern "C" fn on_signal(signal: libc::c_int) {
     if AT_ONCE.load(Ordering::Relaxed) {
         if STDIN_HINT.load(Ordering::Relaxed) {
@@ -1841,7 +1822,6 @@ extern "C" fn on_signal(signal: libc::c_int) {
 }
 
 /// Whether `signal` is ignored, as SIGHUP is under `nohup`.
-#[cfg(unix)]
 fn ignored(signal: libc::c_int) -> bool {
     // SAFETY: a zeroed sigaction is valid; a null new action only reads the
     // current one.
@@ -1854,7 +1834,6 @@ fn ignored(signal: libc::c_int) -> bool {
 
 /// Handle `signal` with `on_signal`. With `once`, the default action comes
 /// back as the handler runs, so a second signal ends smd at once.
-#[cfg(unix)]
 fn handle(signal: libc::c_int, once: bool) {
     // SAFETY: a zeroed sigaction is valid; the handler is async-signal
     // safe. SA_RESTART keeps other system calls from failing with EINTR.
@@ -1874,7 +1853,6 @@ fn handle(signal: libc::c_int, once: bool) {
 /// signal to wake it with. The pipe's write end, which never blocks, goes
 /// to `WAKE`. Neither end is passed on to child processes: none are started
 /// before this. False when the pipe or the thread cannot be made.
-#[cfg(unix)]
 fn start_stop_thread() -> bool {
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: pipe writes two descriptors into fds; fcntl only changes
@@ -1914,7 +1892,6 @@ fn start_stop_thread() -> bool {
 /// the shared memory objects are removed, as the terminal cannot be written
 /// to. Their lock is never held across a write, so this does not wait on a
 /// stuck thread.
-#[cfg(unix)]
 fn make_sure_smd_ends(read: libc::c_int) {
     loop {
         match woken(read, None, None) {
@@ -1941,7 +1918,6 @@ fn make_sure_smd_ends(read: libc::c_int) {
 }
 
 /// What `woken` saw first.
-#[cfg(unix)]
 #[derive(Debug, PartialEq)]
 enum Woken {
     /// A stop signal wrote to the pipe; its byte has been read.
@@ -1955,7 +1931,6 @@ enum Woken {
 /// Wait up to `wait`, or with none for ever, for a byte on `read` or, when
 /// given, for a write to `out` to go through. Asked with select, as poll on
 /// macOS does not work with terminals.
-#[cfg(unix)]
 fn woken(read: libc::c_int, out: Option<libc::c_int>, wait: Option<Duration>) -> io::Result<Woken> {
     let mut timeval = wait.map(|wait| libc::timeval {
         tv_sec: wait.as_secs() as libc::time_t,
@@ -2013,7 +1988,6 @@ fn woken(read: libc::c_int, out: Option<libc::c_int>, wait: Option<Duration>) ->
 
 /// The terminal keys are read from, as crossterm picks it: stdin when it is
 /// one, else /dev/tty.
-#[cfg(unix)]
 fn key_terminal() -> Option<std::fs::File> {
     use std::os::fd::AsFd;
 
@@ -2030,7 +2004,6 @@ fn key_terminal() -> Option<std::fs::File> {
 /// right for a raw terminal that nothing else reads at the same time, as
 /// with the run loop's. A descriptor too high for select is never gone:
 /// `readable` asks poll for it, which on macOS takes any terminal as ready.
-#[cfg(unix)]
 fn gone(fd: libc::c_int) -> bool {
     if fd >= libc::FD_SETSIZE as libc::c_int
         || !kitty::readable(fd, Duration::ZERO).unwrap_or(false)
@@ -2046,7 +2019,6 @@ fn gone(fd: libc::c_int) -> bool {
 /// Wait until the terminal on `fd` hangs up and say whether it did. False
 /// at once where poll cannot watch a terminal, as on macOS. Key presses do
 /// not wake it, as it asks only for the hang-up.
-#[cfg(unix)]
 fn hung_up(fd: libc::c_int) -> bool {
     let mut pfd = libc::pollfd {
         fd,
@@ -2067,7 +2039,6 @@ fn hung_up(fd: libc::c_int) -> bool {
 /// whether SIGHUP reaches smd or not. crossterm reads the gone terminal
 /// again and again without returning, so the run loop cannot end itself;
 /// only the shared memory objects are removed, as nothing can be written.
-#[cfg(unix)]
 fn end_on_hangup(keys: &std::fs::File) {
     if hung_up(keys.as_raw_fd()) {
         hang_up();
@@ -2077,7 +2048,6 @@ fn end_on_hangup(keys: &std::fs::File) {
 }
 
 /// Stop as if SIGHUP came, unless a stop signal already did.
-#[cfg(unix)]
 fn hang_up() {
     let _ = STOP.compare_exchange(0, libc::SIGHUP, Ordering::Relaxed, Ordering::Relaxed);
 }
@@ -2095,7 +2065,6 @@ trait Input {
 /// The real terminal and clock.
 struct Live {
     /// The terminal keys come from, to see whether it has gone.
-    #[cfg(unix)]
     keys: Option<std::fs::File>,
 }
 
@@ -2103,7 +2072,6 @@ impl Live {
     /// Stop as if SIGHUP came when the terminal keys come from has gone,
     /// and say whether it has.
     fn hung_up(&self) -> bool {
-        #[cfg(unix)]
         if self
             .keys
             .as_ref()
@@ -5567,7 +5535,6 @@ mod tests {
         assert_eq!(b.path, dir.join("B.md"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_signal_is_seen_as_ignored_only_when_it_is() {
         // SIGUSR2 stands in for SIGHUP under nohup; nothing else uses it.
@@ -5581,7 +5548,6 @@ mod tests {
     /// A new pseudo-terminal: its master and its slave. Both are opened
     /// close-on-exec, so a child another test starts meanwhile cannot hold
     /// the master open, which would keep the pty up.
-    #[cfg(unix)]
     fn pty() -> (std::fs::File, std::fs::File) {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::OpenOptionsExt;
@@ -5611,7 +5577,6 @@ mod tests {
         (master, slave)
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_terminal_is_gone_only_once_its_other_end_closes() {
         let (mut master, slave) = pty();
@@ -5628,7 +5593,7 @@ mod tests {
     }
 
     // poll cannot watch a terminal on macOS, so `hung_up` does not wait there.
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_hang_up_is_waited_for_but_keys_do_not_end_the_wait() {
         let (mut master, slave) = pty();
@@ -5641,14 +5606,13 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_descriptor_poll_cannot_watch_is_not_taken_for_a_hang_up() {
         // Far above any open descriptor, so poll says it is not valid.
         assert!(!hung_up(libc::c_int::MAX));
     }
 
-    #[cfg(unix)]
     #[test]
     fn output_is_taken_until_the_reader_stops_reading() {
         // A pipe nobody reads stands in for a terminal that stopped reading,

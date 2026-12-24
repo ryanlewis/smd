@@ -2174,7 +2174,6 @@ pub mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn shared_memory_uploads_name_an_object_removed_on_exit() {
         let mut images = Images::new((10, 20));
@@ -2238,7 +2237,6 @@ pub mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_object_whose_upload_failed_is_still_removed() {
         let mut images = Images::new((10, 20));
@@ -2257,7 +2255,6 @@ pub mod tests {
         assert!(images.objects.is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn unread_objects_are_removed_after_a_while() {
         let mut images = Images::new((10, 20));
@@ -2392,7 +2389,6 @@ pub mod tests {
         assert!(out.is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_panic_hook_removes_objects_the_terminal_did_not_read() {
         let mut images = Images::new((10, 20));

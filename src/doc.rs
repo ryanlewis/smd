@@ -1194,6 +1194,13 @@ fn paragraph_blocks(frame: &mut Frame, span: Range<usize>) -> Vec<Block> {
     if frame.left_out && maths.is_empty() && images.is_empty() && !other {
         return Vec::new();
     }
+    // Tags such as `<a name="x"></a>` draw nothing. A no-break space, or a
+    // space in code, does.
+    let plain = InlineStyle::default();
+    let blank = |i: &Inline| matches!(i, Inline::Text { text, style } if *style == plain && text.trim_ascii().is_empty());
+    if maths.is_empty() && images.is_empty() && inlines.iter().all(blank) {
+        return Vec::new();
+    }
     if maths.is_empty() && images.len() == 1 && !other {
         let (src, alt, wiki) = images.remove(0);
         return vec![Block {

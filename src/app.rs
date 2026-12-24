@@ -3700,6 +3700,35 @@ mod tests {
     }
 
     #[test]
+    fn a_line_holding_only_names_takes_no_room() {
+        let view = |md: &str| {
+            let mut v = new_view(md);
+            v.resize(20, 9);
+            v
+        };
+        let lines =
+            |v: &View| -> Vec<String> { v.layout.lines.iter().map(ToString::to_string).collect() };
+        let tag = "<a name=\"x\"></a>";
+        let two = format!("{tag} <a id=\"y\"></a>\n{tag}");
+        for (md, without) in [
+            (format!("a\n\n{tag}\n\n## b"), "a\n\n## b"),
+            (format!("a\n\n{two}\n\n## b"), "a\n\n## b"),
+            (format!("{tag}\n\na"), "a"),
+            (format!("- {tag}\n\n  a"), "- a"),
+            (format!("> a\n>\n> {tag}\n\nb"), "> a\n\nb"),
+        ] {
+            let mut v = view(&md);
+            assert_eq!(lines(&v), lines(&view(without)), "{md:?}");
+            assert!(v.jump_to_heading("x"), "{md:?}");
+        }
+        // A no-break space and a space in code are there to be shown.
+        for shown in ["&nbsp;", "` `"] {
+            let md = format!("a\n\n{shown}\n\nb");
+            assert_eq!(lines(&view(&md)).len(), 5, "{md:?}");
+        }
+    }
+
+    #[test]
     fn jump_to_a_name_with_nothing_after_it_goes_to_the_end() {
         let mut v = new_view(&format!("{}<p><a id=\"x\"></a></p>\n", paragraphs(10)));
         v.resize(20, 5);

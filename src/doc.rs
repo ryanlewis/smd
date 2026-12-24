@@ -867,10 +867,17 @@ fn unspaced_definitions(
 
 /// Where `tag`, from an HTML block `html` at `span`, is in the source: exact
 /// at the top level, and in order inside a quote or list, whose markers the
-/// HTML has lost.
-fn tag_offset(tag: &html::Tag, html: &str, span: &Range<usize>) -> usize {
+/// HTML has lost. `after` is how far past its start to look. It is always
+/// between two characters of `source`.
+fn tag_offset(
+    source: &str,
+    tag: &html::Tag,
+    after: usize,
+    html: &str,
+    span: &Range<usize>,
+) -> usize {
     let offset = tag.raw.as_ptr() as usize - html.as_ptr() as usize;
-    (span.start + offset).min(span.end)
+    source.floor_char_boundary((span.start + offset + after).min(span.end))
 }
 
 struct Builder<'a> {
@@ -1825,12 +1832,13 @@ impl<'a> Builder<'a> {
                     open: tag.attr("open").is_some(),
                     ended: false,
                 };
-                let from = tag_offset(tag, html, span);
+                let from = tag_offset(self.source, tag, 0, html, span);
                 self.stack.push(Frame::new(kind, from..span.end));
             }
             ("details", true) => {
                 self.end_html_part(part);
-                self.end_details(tag_offset(tag, html, span) + tag.raw.len());
+                let end = tag_offset(self.source, tag, tag.raw.len(), html, span);
+                self.end_details(end);
             }
             ("summary", false)
                 if part.is_none() && matches!(self.top().kind, FrameKind::Details { .. }) =>
@@ -4645,6 +4653,18 @@ paragraph @66..72
   "after"
 "#,
         );
+    }
+
+    #[test]
+    fn details_in_a_quote_after_wide_characters_have_a_span_of_whole_characters() {
+        let source = "> <p>\n> 日本<details><summary>s</summary>a</details>日本\n";
+        let BlockKind::Quote(blocks) = parse(source).blocks.remove(0).kind else {
+            panic!("not a quote");
+        };
+        assert!(matches!(blocks[1].kind, BlockKind::Details { .. }));
+        for b in blocks {
+            assert!(source.get(b.span.clone()).is_some(), "{:?}", b.span);
+        }
     }
 
     #[test]

@@ -1,5 +1,4 @@
 //! smd ends when its terminal goes away, whether or not SIGHUP reaches it.
-#![cfg(unix)]
 
 use std::fs::File;
 use std::io::Read;

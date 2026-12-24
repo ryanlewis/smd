@@ -278,7 +278,6 @@ fn run(program: &str, source: &str, theme: Theme, timeout: Duration) -> Result<V
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Its own process group, so a timeout can stop the browser it starts too.
-    #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn().map_err(|e| match e.kind() {
         ErrorKind::NotFound => "mermaid: mmdc not found on PATH".to_string(),
@@ -330,7 +329,6 @@ fn run(program: &str, source: &str, theme: Theme, timeout: Duration) -> Result<V
 
 /// Kill `child` and everything in its process group.
 pub(crate) fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: kill(2) takes plain integers and has no memory effects.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -467,7 +465,6 @@ mod tests {
     /// from this one, the write handle could be inherited by a process
     /// another test is starting at that moment, and Linux refuses to run a
     /// file while any process has it open for writing ("Text file busy").
-    #[cfg(unix)]
     fn write_script(path: &Path, text: &str, mode: &str) {
         let mut child = Command::new("sh")
             .args(["-c", "cat > \"$1\" && chmod \"$2\" \"$1\"", "sh"])
@@ -575,7 +572,6 @@ mod tests {
         assert!(!cached);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_drawn_diagram_is_cached_and_a_failed_one_gives_its_error() {
         let dir = scratch("run");
@@ -601,7 +597,6 @@ mod tests {
         assert_eq!(not_png, Err("mermaid: mmdc gave not a PNG".into()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn mmdc_that_cannot_start_or_fails_silently_says_so() {
         let dir = scratch("cannot");
@@ -622,7 +617,6 @@ mod tests {
         assert_eq!(failed, Err("mermaid: mmdc failed (exit status: 3)".into()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_timeout_stops_the_whole_process_group() {
         let dir = scratch("timeout");

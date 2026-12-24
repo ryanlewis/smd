@@ -15,7 +15,9 @@ env:
 jobs:
   goreleaser:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # More than goreleaser's own limit below, so that a slow release still gets
+    # its attestation.
+    timeout-minutes: 90
     # Protected environment restricted to v* tags. The signing keys and the
     # tap token live there, so runs on other refs never see them.
     environment: release
@@ -97,7 +99,7 @@ jobs:
           distribution: goreleaser
           version: v2.20.6
           # Notarization waits on Apple's queue, which can pass the 30m default.
-          args: release --clean --timeout 60m
+          args: release --clean --timeout 75m
         # Secrets go to this step only, so other steps and what they download
         # cannot read them.
         env:

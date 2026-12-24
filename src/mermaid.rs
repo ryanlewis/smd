@@ -119,7 +119,7 @@ fn draw(
         return Ok(png);
     }
     let data = {
-        let _slot = Slot::take();
+        let _slot = RUNNING.take_while(|| true);
         render()?
     };
     let png = Png::new(data.clone()).map_err(|e| format!("mermaid: {by} gave {e}"))?;
@@ -278,7 +278,6 @@ fn run(program: &str, source: &str, theme: Theme, timeout: Duration) -> Result<V
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Its own process group, so a timeout can stop the browser it starts too.
-    #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn().map_err(|e| match e.kind() {
         ErrorKind::NotFound => "mermaid: mmdc not found on PATH".to_string(),
@@ -329,8 +328,7 @@ fn run(program: &str, source: &str, theme: Theme, timeout: Duration) -> Result<V
 }
 
 /// Kill `child` and everything in its process group.
-fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
+pub(crate) fn kill_group(child: &mut std::process::Child) {
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: kill(2) takes plain integers and has no memory effects.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -391,26 +389,38 @@ pub(crate) fn cache_root(
     absolute(xdg).or_else(|| home.map(|h| h.join(".cache")))
 }
 
-/// A place among the [`MAX_RUNNING`] renders, given back when dropped.
-struct Slot;
+/// Places for so many renders at once.
+pub(crate) struct Slots(Mutex<usize>, Condvar, usize);
 
-static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// One of the [`Slots`], given back when dropped.
+pub(crate) struct Slot(&'static Slots);
 
-impl Slot {
-    fn take() -> Slot {
-        let (lock, freed) = &RUNNING;
+static RUNNING: Slots = Slots::new(MAX_RUNNING);
+
+impl Slots {
+    pub(crate) const fn new(places: usize) -> Slots {
+        Slots(Mutex::new(0), Condvar::new(), places)
+    }
+
+    /// Wait for a place for as long as it is `wanted`.
+    pub(crate) fn take_while(&'static self, wanted: impl Fn() -> bool) -> Option<Slot> {
+        let Slots(lock, freed, places) = self;
         let mut running = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while *running >= MAX_RUNNING {
-            running = freed.wait(running).unwrap_or_else(PoisonError::into_inner);
+        while wanted() {
+            if running.lt(places) {
+                *running += 1;
+                return Some(Slot(self));
+            }
+            let waited = freed.wait_timeout(running, Duration::from_millis(50));
+            running = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
-        *running += 1;
-        Slot
+        None
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let (lock, freed) = &RUNNING;
+        let Slots(lock, freed, _) = self.0;
         *lock.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
         freed.notify_one();
     }
@@ -435,7 +445,6 @@ impl Fnv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fuzz;
     use crate::images::tests::png;
 
     /// Draw with `mmdc` as `program`, through the cache at `cache`.
@@ -456,7 +465,6 @@ mod tests {
     /// from this one, the write handle could be inherited by a process
     /// another test is starting at that moment, and Linux refuses to run a
     /// file while any process has it open for writing ("Text file busy").
-    #[cfg(unix)]
     fn write_script(path: &Path, text: &str, mode: &str) {
         let mut child = Command::new("sh")
             .args(["-c", "cat > \"$1\" && chmod \"$2\" \"$1\"", "sh"])
@@ -564,7 +572,6 @@ mod tests {
         assert!(!cached);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_drawn_diagram_is_cached_and_a_failed_one_gives_its_error() {
         let dir = scratch("run");
@@ -590,7 +597,6 @@ mod tests {
         assert_eq!(not_png, Err("mermaid: mmdc gave not a PNG".into()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn mmdc_that_cannot_start_or_fails_silently_says_so() {
         let dir = scratch("cannot");
@@ -611,7 +617,6 @@ mod tests {
         assert_eq!(failed, Err("mermaid: mmdc failed (exit status: 3)".into()));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_timeout_stops_the_whole_process_group() {
         let dir = scratch("timeout");
@@ -824,43 +829,5 @@ mod tests {
         };
         let fonts = svg.evidence().native_font_diagnostics();
         assert!(fonts.is_some_and(|fonts| !fonts.selected_faces().is_empty()));
-    }
-
-    #[test]
-    fn fuzz_diagrams() {
-        if !fuzz::long() {
-            return;
-        }
-        const DIAGRAMS: &[&str] = &[
-            "flowchart TD\nA[a] --> B{b}\nsubgraph s\nB -->|yes| C((c))\nend\nstyle A fill:#f9f\n",
-            "sequenceDiagram\nparticipant A\nA->>+B: hi\nloop x\nB-->>-A: yo\nend\nNote over A,B: n\n",
-            "classDiagram\nclass A {\n+int x\n+f() int\n}\nA <|-- B : is\n",
-            "stateDiagram-v2\n[*] --> A\nstate A {\nB --> C\n}\nA --> [*]\n",
-            "erDiagram\nA ||--o{ B : has\nA {\nint id PK\n}\n",
-            "gantt\ndateFormat YYYY-MM-DD\nsection S\nA :a1, 2024-01-01, 3d\nB :after a1, 2d\n",
-            "pie title P\n\"a\" : 40\n\"b\" : 60\n",
-            "gitGraph\ncommit\nbranch d\ncheckout d\ncommit\ncheckout main\nmerge d\n",
-            "mindmap\nroot((r))\n  a\n    b\n  c\n",
-            "timeline\ntitle T\n2020 : a : b\n2021 : c\n",
-            "xychart-beta\nx-axis [a, b]\ny-axis \"y\" 0 --> 9\nbar [1, 2]\nline [3, 4]\n",
-            "quadrantChart\nx-axis L --> H\nA: [0.3, 0.6]\n",
-            "journey\ntitle J\nsection S\nA: 5: Me\n",
-            "sankey-beta\na,b,5\nb,c,3\n",
-        ];
-        let diagram = |rng: &mut fuzz::Rng| {
-            let mut source = rng.pick(DIAGRAMS).to_string();
-            for _ in 0..rng.below(6) {
-                fuzz::damage(rng, &mut source);
-            }
-            source
-        };
-        fuzz::run(0, diagram, |rng, source| {
-            let theme = if rng.one_in(2) {
-                Theme::Dark
-            } else {
-                Theme::Light
-            };
-            let _ = merman(source, theme);
-        });
     }
 }

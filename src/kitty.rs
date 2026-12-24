@@ -232,7 +232,6 @@ fn queries(shm: Option<&str>) -> String {
 }
 
 /// The terminal's replies to the start-up queries, read until the DA1 reply.
-#[cfg(unix)]
 fn query(shm: Option<&str>) -> Option<Vec<u8>> {
     use ratatui::crossterm::terminal;
 
@@ -271,7 +270,6 @@ fn query(shm: Option<&str>) -> Option<Vec<u8>> {
 /// graphics replies that come after the DA1 reply up to `grace` longer.
 /// `read` is given the time left and returns `None` when nothing came in
 /// that time or the input ended.
-#[cfg(unix)]
 fn exchange(
     out: &mut impl Write,
     mut read: impl FnMut(Duration) -> Option<Vec<u8>>,
@@ -330,7 +328,6 @@ fn read_replies(
 
 /// The bytes waiting on `fd`, waiting up to `left` for some to arrive. A
 /// signal, such as a window resize, does not end the wait.
-#[cfg(unix)]
 fn read_chunk(fd: libc::c_int, left: Duration) -> Option<Vec<u8>> {
     let deadline = Instant::now() + left;
     loop {
@@ -357,7 +354,6 @@ fn read_chunk(fd: libc::c_int, left: Duration) -> Option<Vec<u8>> {
 /// select, as poll on macOS does not work with terminals, and the replies
 /// come on /dev/tty when the markdown is piped in. A descriptor too high for
 /// select is asked with poll.
-#[cfg(unix)]
 pub(crate) fn readable(fd: libc::c_int, wait: Duration) -> io::Result<bool> {
     if fd < 0 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -401,14 +397,8 @@ pub(crate) fn readable(fd: libc::c_int, wait: Duration) -> io::Result<bool> {
 }
 
 /// Whether the last system call failed because a signal interrupted it.
-#[cfg(unix)]
 pub fn interrupted() -> bool {
     io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-}
-
-#[cfg(not(unix))]
-fn query(_: Option<&str>) -> Option<Vec<u8>> {
-    None
 }
 
 /// Whether `buf` holds the DA1 reply, `CSI ? ... c`.
@@ -795,13 +785,11 @@ mod tests {
     }
 
     /// A pipe holding `input`, its write end closed when `close` is set.
-    #[cfg(unix)]
     struct Pipe {
         read: libc::c_int,
         write: Option<libc::c_int>,
     }
 
-    #[cfg(unix)]
     impl Pipe {
         fn new(input: &[u8], close: bool) -> Pipe {
             let mut fds = [0; 2];
@@ -829,7 +817,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for Pipe {
         fn drop(&mut self) {
             self.close_write();
@@ -838,7 +825,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn read_chunk_reads_what_is_waiting_in_pieces() {
         let input: Vec<u8> = (0..300).map(|i| i as u8).collect();
@@ -851,7 +837,6 @@ mod tests {
         assert_eq!(read_chunk(pipe.read, REPLY_TIMEOUT), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn read_chunk_reads_a_descriptor_too_high_for_select() {
         // A parent that leaves many descriptors open can give /dev/tty one at
@@ -878,14 +863,12 @@ mod tests {
         assert_eq!(chunk.as_deref(), Some(&b"\x1b[?62c"[..]));
     }
 
-    #[cfg(unix)]
     #[test]
     fn read_chunk_gives_up_when_nothing_comes() {
         let pipe = Pipe::new(b"", false);
         assert_eq!(read_chunk(pipe.read, Duration::from_millis(1)), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn exchange_sends_the_queries_on_the_alternate_screen() {
         let reply = b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[6;34;17t\x1b_Gi=31;OK\x1b\\\x1b[?62;22c";
@@ -915,13 +898,11 @@ mod tests {
     /// A grace far longer than the late replies below take, so a busy test
     /// machine that wakes the writer late does not fail them. The wait ends
     /// as soon as the replies are in.
-    #[cfg(unix)]
     const LONG_GRACE: Duration = Duration::from_secs(10);
 
     /// A terminal that answers each read with the next of `chunks`, `None`
     /// standing for a wait in which nothing came, and notes in `waits` how
     /// long each read was given. It answers nothing once the chunks run out.
-    #[cfg(unix)]
     fn scripted<'a>(
         chunks: &'a [Option<&'a [u8]>],
         waits: &'a mut Vec<Duration>,
@@ -933,7 +914,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_slow_terminals_late_replies_are_read() {
         // The cell size comes in time, DA1 only after the timeout (the
@@ -956,7 +936,6 @@ mod tests {
         assert!(waits[chunks.len()..].iter().all(|&w| w <= GRAPHICS_GRACE));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_graphics_reply_after_da1_is_read() {
         // herdr answers DA1 itself and the graphics reply comes later, from
@@ -982,7 +961,6 @@ mod tests {
         assert_eq!(read_chunk(pipe.read, Duration::from_millis(1)), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_shared_memory_reply_after_da1_is_read() {
         // As in herdr: both graphics replies come after DA1, the shared
@@ -1013,7 +991,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn da1_without_graphics_waits_only_the_grace() {
         let chunks: [Option<&[u8]>; 1] = [Some(b"\x1b[?62c")];
@@ -1032,7 +1009,6 @@ mod tests {
         assert!(waits[chunks.len()..].iter().all(|&w| w <= GRAPHICS_GRACE));
     }
 
-    #[cfg(unix)]
     #[test]
     fn exchange_gives_up_on_a_silent_terminal() {
         // Only the outcome is checked, not the time.
@@ -1052,7 +1028,6 @@ mod tests {
         assert!(out.ends_with(b"\x1b[?1049l"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_signal_does_not_end_the_wait() {
         // A window resize (SIGWINCH) while the probe waits interrupts poll.
@@ -1101,10 +1076,8 @@ mod tests {
     }
 
     /// A writer that fails every write.
-    #[cfg(unix)]
     struct Broken;
 
-    #[cfg(unix)]
     impl Write for Broken {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
             Err(io::ErrorKind::BrokenPipe.into())
@@ -1115,7 +1088,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn exchange_reads_nothing_when_the_queries_cannot_be_sent() {
         // The replies would be there, but no query went out to ask for them.
@@ -1155,7 +1127,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn without_shared_memory_the_graphics_reply_ends_the_wait() {
         // Anything after the replies, a key press say, is left for the key
@@ -1174,7 +1145,6 @@ mod tests {
         assert_eq!(waits.len(), 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn readable_says_whether_input_is_waiting() {
         let empty = Pipe::new(b"", false);
@@ -1187,7 +1157,6 @@ mod tests {
 
     /// `fd` duplicated onto a descriptor too high for select, raising the
     /// limit on open files if need be, or `None` if it cannot be.
-    #[cfg(unix)]
     fn high_fd(fd: libc::c_int) -> Option<libc::c_int> {
         let high = libc::FD_SETSIZE as libc::c_int + 11;
         // SAFETY: a zeroed rlimit is valid; getrlimit and setrlimit only
@@ -1206,7 +1175,6 @@ mod tests {
         (dup >= libc::FD_SETSIZE as libc::c_int).then_some(dup)
     }
 
-    #[cfg(unix)]
     #[test]
     fn readable_says_whether_input_is_waiting_too_high_for_select() {
         for (input, waiting) in [(&b""[..], false), (&b"x"[..], true)] {
@@ -1221,7 +1189,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn read_chunk_gives_up_at_once_on_a_bad_descriptor() {
         let start = Instant::now();
@@ -1300,6 +1267,7 @@ mod tests {
             b"ffff",
             b"+fff",
             b"\x07",
+            b"\0",
         ];
         let reply = |rng: &mut fuzz::Rng| {
             let parts: Vec<&[u8]> = (0..rng.below(12)).map(|_| rng.pick(PARTS)).collect();

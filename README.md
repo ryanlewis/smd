@@ -268,9 +268,9 @@ Checkboxes in a file smd cannot write to are shown but passed over by Tab and cl
 
 ![Following a wiki link, with the back and forward toolbar](docs/images/links.png)
 
-The toolbar on the top row has Back and Forward buttons, dimmed when there is nowhere to go, and the name of the note. Following a link to another note opens it in smd. A link to a heading in the same note scrolls to it, and Back returns to where you were. A heading's address is the one GitHub gives it, so `#usage-1` is the second "Usage"; its text works too. Web links and files smd does not show (such as a PDF) are opened with the system's opener, `open` or `xdg-open`.
+The toolbar on the top row has Back and Forward buttons, dimmed when there is nowhere to go, and the name of the note. Following a link to another note opens it in smd. A link to a heading in the same note scrolls to it, and Back returns to where you were. A heading's address is the one GitHub gives it, so `#usage-1` is the second "Usage"; its text works too. A link also goes to an HTML tag with that `id`, or an `<a>` with that `name`. Web links and files smd does not show (such as a PDF) are opened with the system's opener, `open` or `xdg-open`.
 
-Obsidian wiki links work: `[[Note]]`, `[[folder/Note|text]]`, `[[Note#Heading]]` and `[[#Heading]]`. smd finds the vault by looking up from the file for a folder with a `.obsidian` folder in it, and looks up a note by name anywhere in the vault, as Obsidian does. A note outside a vault looks in its own folder and the folders below it. An embedded image, `![[diagram.png]]`, is shown like any other image.
+Obsidian wiki links work: `[[Note]]`, `[[folder/Note|text]]`, `[[Note#Heading]]`, `[[#Heading]]` and, for a heading under another, `[[Note#Heading#Subheading]]`. smd finds the vault by looking up from the file for a folder with a `.obsidian` folder in it, and looks up a note by name anywhere in the vault, as Obsidian does. A note outside a vault looks in its own folder and the folders below it. An embedded image, `![[diagram.png]]`, is shown like any other image.
 
 An embedded note, `![[Note]]`, on a line of its own, shows that note's content in a frame, under the note's name, which links to it. `![[Note#Heading]]` shows only that heading's section, and `![[Note#^block]]` shows the whole note. The embedded note's frontmatter is left out. Links inside an embed lead where they would from the embedded note, and its tasks cannot be ticked. An embed in the middle of a sentence, one that cannot be found, a loop, or one nested more than three deep is shown as a link.
 
@@ -370,7 +370,7 @@ A key is a character (`j`, `G`, `?`), or a name: `enter`, `tab`, `shift-tab`, `b
 
 - Links in headings drawn as images cannot be selected or clicked. Headings are drawn as larger text, with links that work, only in terminals with the text sizing protocol. Ghostty does not have it yet, so it shows headings as images; set `headings = "text"` for plain text headings with working links.
 - Only the first frame of a GIF is shown.
-- SVGs are drawn by resvg, which covers most of SVG but not all of CSS. Text in an SVG is set in the diagram fonts (see [Fonts](#fonts)), whatever font it names.
+- SVGs are drawn by resvg, which covers most of SVG but not all of CSS. Text in an SVG is set in the diagram fonts (see [Fonts](#fonts)), whatever font it names. Each SVG is drawn in a separate process, with at most 15 seconds of processor time each time it is tried, and 1.25 GB of memory. One that needs more memory is tried again at half the size. One that hits a limit, or takes longer than a minute in all, shows its alt text.
 - Diagrams are drawn by merman, which follows mermaid closely but not exactly: a diagram may be laid out a little differently from mermaid's own, and a few that mermaid rejects are drawn. Set `mermaid = "mmdc"` to use mermaid-cli.
 - Diagram labels in Chinese, Japanese and other scripts outside the diagram font, and emoji in labels, are drawn as boxes.
 

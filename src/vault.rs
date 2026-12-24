@@ -7,18 +7,23 @@
 //! one nearest the linking note winning when several share it. A file outside
 //! any vault looks up wiki links in its own folder and those below it.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::doc::{Block, BlockKind, Inline, Link, is_image, tidy_dest};
+use crate::doc::{Block, BlockKind, Document, Inline, Link, is_image, tidy_dest};
 use crate::html::{self, Piece};
 
 /// The most files indexed, so a file outside a vault in a huge folder does
 /// not walk the whole disk.
 const MAX_FILES: usize = 50_000;
+
+/// The most files and folders walked again when a wiki link is not found.
+/// More would make each try at such a link slow.
+const MAX_AGAIN: usize = 10_000;
 
 /// Folders never looked in.
 const SKIP: &[&str] = &[".obsidian", ".git", ".trash", "node_modules", "target"];
@@ -45,8 +50,11 @@ pub enum Target {
 pub struct Vault {
     /// The folder wiki links are looked up in.
     pub root: PathBuf,
-    /// Lower-cased file name to every file with it, made on first use.
-    index: OnceLock<HashMap<String, Vec<PathBuf>>>,
+    /// Lower-cased file name to every file with it, and how many folders were
+    /// read for it, made on first use.
+    index: OnceLock<(HashMap<String, Vec<PathBuf>>, usize)>,
+    /// Whether a file in the index was found to be gone.
+    stale: Cell<bool>,
 }
 
 impl Vault {
@@ -61,6 +69,7 @@ impl Vault {
         Vault {
             root,
             index: OnceLock::new(),
+            stale: Cell::new(false),
         }
     }
 
@@ -68,6 +77,30 @@ impl Vault {
     /// moving to it.
     pub fn holds(&self, file: &Path) -> bool {
         folder(file).starts_with(&self.root)
+    }
+
+    /// Look at the files anew the next time a wiki link is followed.
+    pub fn refresh(&mut self) {
+        self.index = OnceLock::new();
+        self.stale.set(false);
+    }
+
+    /// Whether a wiki link led past a file that is gone, which may have moved
+    /// nearer than the one it led to.
+    pub fn stale(&self) -> bool {
+        self.stale.get()
+    }
+
+    /// `refresh` after a wiki link may have been led wrong, unless the vault is
+    /// a large one. Returns whether it did.
+    pub fn look_again(&mut self) -> bool {
+        let small = self.index.get().is_none_or(|(files, folders)| {
+            files.values().map(Vec::len).sum::<usize>() + folders <= MAX_AGAIN
+        });
+        if small {
+            self.refresh();
+        }
+        small
     }
 
     /// Where `link`, in the note at `from`, leads.
@@ -140,9 +173,15 @@ impl Vault {
         let base = file.rsplit('/').next().unwrap_or(&file).to_lowercase();
         let suffix = format!("/{}", file.to_lowercase());
         let found = self.index().get(&base)?;
-        let matching = found
-            .iter()
-            .filter(|p| !file.contains('/') || lower(p).ends_with(&suffix));
+        // One may be gone since the files were looked at.
+        let matching = found.iter().filter(|p| {
+            let named = !file.contains('/') || lower(p).ends_with(&suffix);
+            let there = named && p.is_file();
+            if named && !there {
+                self.stale.set(true);
+            }
+            there
+        });
         nearest(matching, from)
     }
 
@@ -158,8 +197,8 @@ impl Vault {
     }
 
     fn index(&self) -> &HashMap<String, Vec<PathBuf>> {
-        self.index
-            .get_or_init(|| index_files(&self.root, MAX_FILES).0)
+        let index = || index_files(&self.root, MAX_FILES);
+        &self.index.get_or_init(index).0
     }
 
     /// Point every wiki-embedded image at its file in the vault, so it loads
@@ -306,7 +345,8 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
-/// A heading as a link's `#heading` is looked up.
+/// A heading, or the name of an HTML tag, as a link's `#heading` is looked up.
+#[derive(Default)]
 struct Heading<'a> {
     text: String,
     typed: &'a str,
@@ -316,68 +356,131 @@ struct Heading<'a> {
     at: usize,
     /// Whether it is inside another block, such as a quote or list.
     nested: bool,
+    level: u8,
+    /// The index of the heading whose section it is in.
+    parent: Option<usize>,
 }
 
-/// Where the heading that `wanted`, from a [`Target`], leads to starts in
-/// `source`, the note `blocks` were read from. The heading with that address
-/// on GitHub wins, then one whose text is `wanted`, then the first that
-/// matches loosely. For a wiki link the address comes last, as Obsidian has
-/// none. Headings inside quotes, lists and the like always count towards
-/// GitHub's numbers, but are found only when `nested` is set.
-pub fn find_heading(source: &str, blocks: &[Block], wanted: &str, nested: bool) -> Option<usize> {
+impl Heading<'_> {
+    /// Whether its text is `wanted`, in any case.
+    fn is(&self, wanted: &str) -> bool {
+        self.text.trim().to_lowercase() == wanted.to_lowercase()
+    }
+
+    /// Whether it matches `wanted` loosely. One with `:tada:` in it is shown
+    /// with an emoji, so what was typed is looked at too.
+    fn is_like(&self, wanted: &str) -> bool {
+        heading_matches(&self.text, wanted) || heading_matches(self.typed, wanted)
+    }
+}
+
+/// Where the heading that `wanted`, from a [`Target`], leads to starts in the
+/// source of `doc`. The heading with that address on GitHub wins, then one
+/// whose text is `wanted`, then the first that matches loosely. For a wiki
+/// link the address comes last, as Obsidian has none, and `One#Two` is a
+/// heading Two under One, unless a heading has that text. The name of an HTML
+/// tag is an address too, and the first one drawn wins. Headings inside
+/// quotes, lists and the like always count towards GitHub's numbers, but they
+/// and names are found only when `nested` is set.
+pub fn find_heading(doc: &Document, wanted: &str, nested: bool) -> Option<usize> {
+    // Footnotes come last, as they are drawn, and start at the source's end.
+    let end = doc
+        .blocks
+        .partition_point(|b| b.span.start < doc.source.len());
+    let blocks: Vec<&Block> = doc.blocks.iter().collect();
     let mut all = Vec::new();
-    headings(source, blocks, false, &mut all);
+    headings(&doc.source, &blocks[..end], false, None, &mut all);
+    let in_body = all.len();
+    headings(&doc.source, &blocks[end..], false, None, &mut all);
     number(&mut all);
-    all.retain(|h| nested || !h.nested);
     let (wiki, wanted) = (wanted.starts_with('#'), wanted.trim_start_matches('#'));
-    let lower = wanted.to_lowercase();
+    let under = wiki.then(|| find_under(&all, wanted, nested)).flatten();
+    let mut notes = all.split_off(in_body);
+    all.extend(doc.names.iter().map(|(name, at)| Heading {
+        address: name.clone(),
+        at: *at,
+        nested: true,
+        ..Heading::default()
+    }));
+    all.sort_by_key(|h| h.at);
+    all.append(&mut notes);
+    all.retain(|h| nested || !h.nested);
     let address = |h: &Heading| h.address == wanted;
-    let same = |h: &Heading| h.text.trim().to_lowercase() == lower;
-    // One with `:tada:` in it is shown with an emoji, so what was typed is
-    // looked at too.
-    let loose = |h: &Heading| heading_matches(&h.text, wanted) || heading_matches(h.typed, wanted);
-    let order: [&dyn Fn(&Heading) -> bool; 3] = if wiki {
-        [&same, &loose, &address]
+    let same = |h: &Heading| h.is(wanted);
+    let loose = |h: &Heading| h.is_like(wanted);
+    let nested_path = |h: &Heading| under == Some(h.at);
+    let order: &[&dyn Fn(&Heading) -> bool] = if wiki {
+        &[&same, &nested_path, &loose, &address]
     } else {
-        [&address, &same, &loose]
+        &[&address, &same, &loose]
     };
     let found = order.iter().find_map(|is| all.iter().find(|h| is(h)));
     found.map(|h| h.at)
 }
 
-/// Add the headings in `blocks` to `out`, in order.
-fn headings<'a>(source: &'a str, blocks: &[Block], nested: bool, out: &mut Vec<Heading<'a>>) {
+/// Where the heading that `wanted`, the `One#Two` of a wiki link, leads to
+/// starts: the first Two in the section of a One, however many levels below
+/// it. Exact matches win over loose ones. `None` when `wanted` has one part.
+fn find_under(all: &[Heading], wanted: &str, nested: bool) -> Option<usize> {
+    let parts = wanted.split('#').map(str::trim);
+    let mut above: Vec<&str> = parts.filter(|p| !p.is_empty()).collect();
+    let last = above.pop().filter(|_| !above.is_empty())?;
+    let matches = |h: &Heading, part: &str, exact: bool| h.is(part) || (!exact && h.is_like(part));
+    let ranks = [(true, true), (true, false), (false, true), (false, false)];
+    ranks.iter().find_map(|&(above_exact, last_exact)| {
+        let found = all.iter().find(|h| {
+            if (h.nested && !nested) || !matches(h, last, last_exact) {
+                return false;
+            }
+            // Go up through the headings it is under, passing over any that
+            // the link leaves out.
+            let mut above = above.iter().rev().peekable();
+            let mut parent = h.parent;
+            while let Some(h) = parent.map(|i| &all[i]) {
+                above.next_if(|part| matches(h, part, above_exact));
+                parent = h.parent;
+            }
+            above.peek().is_none()
+        });
+        found.map(|h| h.at)
+    })
+}
+
+/// Add the headings in `blocks` to `out`, in order. The blocks are in the
+/// section of the heading `outer`, which none of them ends.
+fn headings<'a>(
+    source: &'a str,
+    blocks: &[&Block],
+    nested: bool,
+    outer: Option<usize>,
+    out: &mut Vec<Heading<'a>>,
+) {
+    let mut parent = outer;
     for b in blocks {
-        match &b.kind {
-            BlockKind::Heading { content, .. } => {
-                let text = content.iter().map(|i| match i {
-                    Inline::Text { text, .. } => text.as_str(),
-                    Inline::Break => " ",
-                });
-                let typed = source.get(b.span.clone()).unwrap_or("");
-                out.push(Heading {
-                    address: address(content, typed),
-                    text: text.collect(),
-                    typed,
-                    at: b.span.start,
-                    nested,
-                });
+        if let BlockKind::Heading { level, content } = &b.kind {
+            while parent != outer
+                && let Some(i) = parent
+                && out[i].level >= *level
+            {
+                parent = out[i].parent;
             }
-            BlockKind::Quote(inner)
-            | BlockKind::Callout { blocks: inner, .. }
-            | BlockKind::Details { blocks: inner, .. } => headings(source, inner, true, out),
-            BlockKind::List { items, .. } => {
-                for item in items {
-                    headings(source, &item.blocks, true, out);
-                }
-            }
-            BlockKind::Definition { definitions, .. } => {
-                for details in definitions {
-                    headings(source, details, true, out);
-                }
-            }
-            _ => {}
+            let text = content.iter().map(|i| match i {
+                Inline::Text { text, .. } => text.as_str(),
+                Inline::Break => " ",
+            });
+            let typed = source.get(b.span.clone()).unwrap_or("");
+            out.push(Heading {
+                address: address(content, typed),
+                text: text.collect(),
+                typed,
+                at: b.span.start,
+                nested,
+                level: *level,
+                parent,
+            });
+            parent = Some(out.len() - 1);
         }
+        headings(source, &b.inner(), true, parent, out);
     }
 }
 
@@ -950,6 +1053,29 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_note_does_not_hide_another_of_its_name() {
+        let files = ["a/HOME.md", "a/Plan.md", "b/Plan.md"];
+        let v = TempVault::empty("vault-hidden", &files);
+        let home = v.path("a/HOME.md");
+        let vault = Vault::for_file(&home);
+        assert_eq!(vault.wiki("Plan", &home), Some(v.path("a/Plan.md")));
+        std::fs::remove_file(v.path("a/Plan.md")).unwrap();
+        assert_eq!(vault.wiki("Plan", &home), Some(v.path("b/Plan.md")));
+    }
+
+    #[test]
+    fn a_large_vault_is_not_walked_again_for_a_link_that_is_not_found() {
+        let v = TempVault::empty("vault-again", &["HOME.md"]);
+        let mut vault = Vault::for_file(&v.path("HOME.md"));
+        for (folders, again) in [(MAX_AGAIN - 1, true), (MAX_AGAIN, false)] {
+            let one = HashMap::from([("home.md".into(), vec![v.path("HOME.md")])]);
+            vault.index = OnceLock::from((one, folders));
+            assert_eq!(vault.look_again(), again);
+            assert_eq!(vault.index.get().is_none(), again);
+        }
+    }
+
+    #[test]
     fn the_walk_stops_once_the_index_is_full() {
         // Two notes fill it, so the folders below are not read.
         let files = ["a.md", "b.md", "deep/c.md", "deep/er/d.md", "wide/e.md"];
@@ -1034,13 +1160,13 @@ mod tests {
 
     /// The line of the heading in `md` that `#wanted` leads to.
     fn found<'a>(md: &'a str, wanted: &str) -> Option<&'a str> {
-        let at = find_heading(md, &crate::doc::parse(md).blocks, wanted, true)?;
+        let at = find_heading(&crate::doc::parse(md), wanted, true)?;
         md[at..].lines().next()
     }
 
     /// The number of the heading in `md` that `#wanted` leads to, from 1.
     fn nth(md: &str, wanted: &str) -> Option<usize> {
-        let at = find_heading(md, &crate::doc::parse(md).blocks, wanted, true)?;
+        let at = find_heading(&crate::doc::parse(md), wanted, true)?;
         Some(md[..at].matches("# ").count() + 1)
     }
 
@@ -1074,6 +1200,60 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_wiki_link_leads_to_the_heading_under_the_others() {
+        let md = "# Two\n\n# One\n\n## Mid\n\n### Two\n\n## Three\n\n# Four\n\n## Two\n\n\
+                  # One\n\n## Five\n";
+        assert_eq!(nth(md, "#Two"), Some(1));
+        assert_eq!(nth(md, "#One#Two"), Some(4));
+        assert_eq!(nth(md, "#one # two"), Some(4));
+        assert_eq!(nth(md, "#One#Mid#Two"), Some(4));
+        assert_eq!(nth(md, "#Four#Two"), Some(7));
+        // The second One.
+        assert_eq!(nth(md, "#One#Five"), Some(9));
+        // Not under it, under it in another order, or not there at all.
+        assert_eq!(nth(md, "#Three#Two"), None);
+        assert_eq!(nth(md, "#Mid#One#Two"), None);
+        assert_eq!(nth(md, "#Two#Two"), None);
+        assert_eq!(nth(md, "#One#Six"), None);
+        // Only in a wiki link.
+        assert_eq!(nth(md, "One#Two"), None);
+    }
+
+    #[test]
+    fn a_nested_wiki_link_finds_the_exact_heading_before_a_loose_match() {
+        let md = "# C++\n\n## Use!\n\n## Use\n\n# C\n\n## Use\n\n# D!\n\n## Use\n";
+        assert_eq!(nth(md, "#C#Use"), Some(5));
+        assert_eq!(nth(md, "#C++#Use"), Some(3));
+        assert_eq!(nth(md, "#D#use"), Some(7));
+    }
+
+    #[test]
+    fn a_wiki_link_to_a_heading_with_a_hash_leads_to_it() {
+        let md = "# C\n\n# C# notes\n\n## F#\n\n### Two\n";
+        for whole in ["#C# notes", "#c#notes", "#C#notes!", "#C notes"] {
+            assert_eq!(found(md, whole), Some("# C# notes"), "{whole}");
+        }
+        assert_eq!(found(md, "#F#"), Some("## F#"));
+        assert_eq!(found(md, "#F##Two"), Some("### Two"));
+        assert_eq!(found(md, "#C notes#Two"), Some("### Two"));
+        // Its exact text comes first, then a heading under another, and then
+        // a loose match.
+        let md = "# C\n\n## notes\n\n# C# notes\n\n# Issue\n\n## 1\n\n# Issue #1\n";
+        assert_eq!(found(md, "#C# notes"), Some("# C# notes"));
+        assert_eq!(found(md, "#C#notes"), Some("## notes"));
+        assert_eq!(found(md, "#Issue#1"), Some("## 1"));
+        assert_eq!(found(md, "#Issue #1"), Some("# Issue #1"));
+    }
+
+    #[test]
+    fn a_heading_in_a_quote_does_not_end_the_section_around_it() {
+        let md = "## One\n\n> # Note\n>\n> ## In\n\n### Two\n";
+        assert_eq!(found(md, "#One#Two"), Some("### Two"));
+        assert_eq!(found(md, "#One#Note#In"), Some("## In"));
+        assert_eq!(found(md, "#Note#Two"), None);
+    }
+
+    #[test]
     fn an_exact_heading_wins_over_an_earlier_loose_match() {
         let md = "# v1.10\n\n# v11.0\n\n# C++\n\n# C\n\n# Foo-bar\n\n# Foobar\n";
         assert_eq!(found(md, "v11.0"), Some("# v11.0"));
@@ -1093,7 +1273,8 @@ mod tests {
         let of = |heading: &str| {
             let mut all = Vec::new();
             let md = format!("# {heading}\n");
-            headings(&md, &crate::doc::parse(&md).blocks, false, &mut all);
+            let doc = crate::doc::parse(&md);
+            headings(&md, &[&doc.blocks[0]], false, None, &mut all);
             all.remove(0).address
         };
         assert_eq!(of("Foo & Bar"), "foo--bar");
@@ -1208,6 +1389,7 @@ mod tests {
             "a.png",
             "://",
             "mailto:",
+            "\0",
             "?",
             "\\",
             "İ",

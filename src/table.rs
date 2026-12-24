@@ -2,13 +2,13 @@
 //! one with too many columns to wrap well is drawn as cards: a block of
 //! `Header: value` lines per row.
 
-use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::Alignment;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthChar;
 
-use crate::doc::{Embed, InlineStyle, Link, embed, is_wiki, link_dest, typed_dashes, with_emoji};
-use crate::render::{LinkSpot, breaks_at, clusters, drawn_width};
+use crate::doc::{Inline, InlineStyle, Link};
+use crate::render::{LinkSpot, breaks_at, clusters, drawn_width, scripted};
 
 /// The longest word a column is widened to hold whole. A longer one, such as
 /// a URL, breaks.
@@ -31,8 +31,12 @@ const BORDER: Style = Style::new().fg(Color::DarkGray);
 /// there does not count against `MAX_HARD`.
 const BREAK_AFTER: &str = "/-_.,:=";
 
-/// The text of one cell, in runs of one style each.
+/// The text of one cell, in runs of one style each. A line break is a run of
+/// its own, `BREAK`.
 type Cell = Vec<(String, InlineStyle)>;
+
+/// The text of a run that breaks the line. No other run has one in it.
+const BREAK: &str = "\n";
 
 /// Characters, each with the index of the run it came from.
 type Chars = Vec<(char, usize)>;
@@ -67,26 +71,28 @@ pub struct Drawn {
 }
 
 impl Table {
-    pub fn parse(source: &str) -> Table {
-        let options = Options::ENABLE_TABLES
-            | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_MATH
-            | Options::ENABLE_WIKILINKS
-            | Options::ENABLE_SMART_PUNCTUATION;
-        let mut builder = Builder::default();
-        for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
-            let event = match (event, typed_dashes(source, range)) {
-                (Event::Text(_), Some(typed)) => Event::Text(typed.into()),
-                (event, _) => event,
-            };
-            builder.event(event);
+    pub fn new(aligns: &[Alignment], rows: &[Vec<Vec<Inline>>]) -> Table {
+        let mut aligns = aligns.to_vec();
+        let mut rows: Vec<Vec<Cell>> = rows
+            .iter()
+            .map(|row| row.iter().map(|content| cell(content)).collect())
+            .collect();
+        // An alignment and a cell in every row for each column.
+        let columns = aligns
+            .len()
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+            .max(1);
+        aligns.resize(columns, Alignment::None);
+        for row in &mut rows {
+            row.resize_with(columns, Vec::new);
         }
-        builder.finish()
-    }
-
-    /// Whether no table was found in the source, so there is none to draw.
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        let (links, run_links) = cell_links(&rows);
+        Table {
+            aligns,
+            rows,
+            links,
+            run_links,
+        }
     }
 
     /// The table drawn in `avail` columns: as it is when it fits, with its
@@ -125,7 +131,7 @@ impl Table {
 
     /// The width of each column with nothing wrapped.
     fn natural(&self) -> Vec<usize> {
-        self.per_column(|cell| text_width(cell))
+        self.per_column(longest_line)
     }
 
     /// The widest word in each column, at most `WORD_CAP`.
@@ -284,7 +290,7 @@ impl Table {
         // lining up would leave the values too little room.
         let label = heads
             .iter()
-            .map(|h| text_width(h))
+            .map(longest_line)
             .max()
             .unwrap_or(0)
             .min(width / 3);
@@ -318,8 +324,9 @@ impl Table {
         let mut values =
             pieces(&value, &self.run_links[r][c], Style::default(), &styled).into_iter();
         let mut lines = Vec::new();
-        let head_width = text_width(head) + 1;
-        if head_width <= label + 1 {
+        let head_width = longest_line(head) + 1;
+        let broken = head.iter().any(|(text, _)| text == BREAK);
+        if head_width <= label + 1 && !broken {
             let whole = Wrapped::whole(head);
             let mut line = pieces(&whole, head_ids, BOLD, &styled).remove(0);
             let pad = " ".repeat(indent - head_width);
@@ -428,7 +435,13 @@ struct Wrapped {
 /// that keeps at least half the line, and at the width otherwise. Spaces
 /// at a break are dropped; spaces between words on a line are kept.
 fn wrap(cell: &Cell, width: usize) -> Wrapped {
-    let (lines, hard) = fill(cell_words(cell), width.max(1));
+    let mut hard = 0;
+    let mut lines = Vec::new();
+    for words in cell_words(cell) {
+        let (filled, broken) = fill(words, width.max(1));
+        lines.extend(filled);
+        hard += broken;
+    }
     let mut sources = Vec::with_capacity(lines.len());
     let lines = lines
         .into_iter()
@@ -445,13 +458,21 @@ fn wrap(cell: &Cell, width: usize) -> Wrapped {
     }
 }
 
-/// The words of `cell`, each with the spaces before it, as characters
-/// with the index of the run each came from.
-fn cell_words(cell: &Cell) -> Vec<(Chars, Chars)> {
+/// The words of each line of `cell`, each with the spaces before it, as
+/// characters with the index of the run each came from.
+fn cell_words(cell: &Cell) -> Vec<Vec<(Chars, Chars)>> {
+    let mut lines = Vec::new();
     let mut words: Vec<(Chars, Chars)> = Vec::new();
     let mut gap = Vec::new();
     let mut word = Vec::new();
     for (i, (text, _)) in cell.iter().enumerate() {
+        if text == BREAK {
+            if !word.is_empty() {
+                words.push((std::mem::take(&mut gap), std::mem::take(&mut word)));
+            }
+            lines.push(std::mem::take(&mut words));
+            continue;
+        }
         for c in text.chars() {
             if breaks_at(c) {
                 if !word.is_empty() {
@@ -467,7 +488,8 @@ fn cell_words(cell: &Cell) -> Vec<(Chars, Chars)> {
     if !word.is_empty() {
         words.push((gap, word));
     }
-    words
+    lines.push(words);
+    lines
 }
 
 /// `words` filled into lines no wider than `width`, and how many were
@@ -590,153 +612,42 @@ fn chars_width(chars: &[(char, usize)]) -> usize {
     drawn_width(&chars.iter().map(|(c, _)| *c).collect::<String>())
 }
 
-/// A table read from parser events, one at a time.
-#[derive(Default)]
-struct Builder {
-    aligns: Vec<Alignment>,
-    rows: Vec<Vec<Cell>>,
-    /// The style of the text read next.
-    style: InlineStyle,
-    /// How deep in emphasis, strong and strikethrough spans, which nest.
-    depth: [u32; 3],
-    /// For each image started and not yet ended, whether it embeds a note.
-    embeds: Vec<bool>,
-}
-
-impl Builder {
-    fn event(&mut self, event: Event) {
-        match event {
-            Event::Start(tag) => self.start(tag),
-            Event::End(tag) => self.end(tag),
-            event => {
-                if let Some(run) = self.run(event) {
-                    self.push(run);
-                }
-            }
-        }
-    }
-
-    fn start(&mut self, tag: Tag) {
-        match tag {
-            Tag::Table(aligns) => self.aligns = aligns,
-            Tag::TableHead | Tag::TableRow => self.rows.push(Vec::new()),
-            Tag::TableCell => {
-                if let Some(row) = self.rows.last_mut() {
-                    row.push(Vec::new());
-                }
-            }
-            Tag::Emphasis => self.style.emphasis = nest(&mut self.depth[0], true),
-            Tag::Strong => self.style.strong = nest(&mut self.depth[1], true),
-            Tag::Strikethrough => self.style.strikethrough = nest(&mut self.depth[2], true),
-            Tag::Link {
-                link_type,
-                dest_url,
-                ..
-            } => {
-                let wiki = is_wiki(link_type);
-                self.style.link = Some(Link {
-                    dest: link_dest(&dest_url, wiki).into_owned(),
-                    wiki,
-                });
-            }
-            Tag::Image {
-                link_type,
-                dest_url,
-                ..
-            } => {
-                // An embedded note is shown as a link to it, and an image as
-                // its alt text, as in a paragraph.
-                let wiki = is_wiki(link_type);
-                match embed(&dest_url, wiki) {
-                    Embed::Note(link) => {
-                        self.embeds.push(true);
-                        self.style.link = Some(link);
-                    }
-                    Embed::Image => {
-                        self.embeds.push(false);
-                        self.push(("[image: ".to_string(), self.style.clone()));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn end(&mut self, tag: TagEnd) {
-        match tag {
-            TagEnd::Emphasis => self.style.emphasis = nest(&mut self.depth[0], false),
-            TagEnd::Strong => self.style.strong = nest(&mut self.depth[1], false),
-            TagEnd::Strikethrough => self.style.strikethrough = nest(&mut self.depth[2], false),
-            TagEnd::Link => self.style.link = None,
-            TagEnd::Image => {
-                if self.embeds.pop() == Some(true) {
-                    self.style.link = None;
-                } else {
-                    self.push(("]".to_string(), self.style.clone()));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// The text an event adds to a cell, and its style.
-    fn run(&self, event: Event) -> Option<(String, InlineStyle)> {
-        let run = match event {
-            Event::Text(t) => (
-                with_emoji(&t, self.style.link.as_ref()).into_owned(),
-                self.style.clone(),
-            ),
-            Event::InlineHtml(t) | Event::Html(t) => (t.to_string(), self.style.clone()),
-            Event::Code(t) => (
-                t.to_string(),
-                InlineStyle {
-                    code: true,
-                    ..self.style.clone()
-                },
-            ),
-            Event::InlineMath(t) | Event::DisplayMath(t) => (
-                t.to_string(),
-                InlineStyle {
-                    math: true,
-                    ..self.style.clone()
-                },
-            ),
-            Event::SoftBreak | Event::HardBreak => (" ".to_string(), self.style.clone()),
-            _ => return None,
+/// A cell's inline content as runs, joined where their styles match, with
+/// no spaces at the ends of its lines and no break at its end.
+fn cell(content: &[Inline]) -> Cell {
+    let mut cell = Cell::new();
+    for inline in content {
+        let Inline::Text { text, style } = inline else {
+            trim_end(&mut cell);
+            cell.push((BREAK.to_string(), InlineStyle::default()));
+            continue;
         };
-        Some((plain_spaces(&run.0), run.1))
-    }
-
-    /// Add a run to the last cell, joined to its last run when their styles
-    /// match. Text outside a cell is dropped.
-    fn push(&mut self, (text, style): (String, InlineStyle)) {
-        let Some(cell) = self.rows.last_mut().and_then(|row| row.last_mut()) else {
-            return;
+        let (text, style) = scripted(&plain_spaces(text), style);
+        let line_start = cell.last().is_none_or(|(text, _)| text == BREAK);
+        let text = if line_start {
+            text.trim_start_matches(' ')
+        } else {
+            &text
         };
         match cell.last_mut() {
-            Some((s, last)) if *last == style => s.push_str(&text),
-            _ => cell.push((text, style)),
+            _ if text.is_empty() => {}
+            Some((last, s)) if !line_start && *s == style => last.push_str(text),
+            _ => cell.push((text.to_string(), style)),
         }
     }
+    trim_end(&mut cell);
+    cell.pop_if(|(text, _)| text == BREAK);
+    cell
+}
 
-    /// The table, with an alignment and a cell in every row for each column.
-    fn finish(mut self) -> Table {
-        let columns = self
-            .aligns
-            .len()
-            .max(self.rows.iter().map(Vec::len).max().unwrap_or(0))
-            .max(1);
-        self.aligns.resize(columns, Alignment::None);
-        for row in &mut self.rows {
-            row.resize_with(columns, Vec::new);
+/// Drop the spaces at the end of `cell`.
+fn trim_end(cell: &mut Cell) {
+    while let Some((text, _)) = cell.last_mut() {
+        text.truncate(text.trim_end_matches(' ').len());
+        if !text.is_empty() {
+            return;
         }
-        let (links, run_links) = cell_links(&self.rows);
-        Table {
-            aligns: self.aligns,
-            rows: self.rows,
-            links,
-            run_links,
-        }
+        cell.pop();
     }
 }
 
@@ -796,14 +707,10 @@ fn run_ids(cell: &Cell, hidden: bool, found: &mut Vec<(Link, bool)>) -> Vec<Opti
     ids
 }
 
-/// Go in or out of a span that nests. Returns whether still inside one.
-fn nest(depth: &mut u32, start: bool) -> bool {
-    if start {
-        *depth += 1;
-    } else {
-        *depth = depth.saturating_sub(1);
-    }
-    *depth > 0
+/// The width of the longest line of `cell`.
+fn longest_line(cell: &Cell) -> usize {
+    let lines = cell.split(|(text, _)| text == BREAK);
+    lines.map(text_width).max().unwrap_or(0)
 }
 
 fn text_width(cell: &[(String, InlineStyle)]) -> usize {
@@ -831,7 +738,18 @@ fn padding(align: Alignment, extra: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::doc::{self, BlockKind};
     use crate::fuzz;
+
+    impl Table {
+        /// The table that `source` is.
+        fn parse(source: &str) -> Table {
+            match &doc::parse(source).blocks[0].kind {
+                BlockKind::Table { aligns, rows } => Table::new(aligns, rows),
+                other => panic!("not a table: {other:?}"),
+            }
+        }
+    }
 
     fn plain(table: &Table, avail: usize) -> Vec<String> {
         let lines = table.lines(avail, |base, _| base).lines;
@@ -977,8 +895,17 @@ mod tests {
     }
 
     #[test]
-    fn cells_keep_strikethrough_math_html_and_wiki_links() {
-        let table = Table::parse("| ~~a ~b~ c~~ d | $x$ <br> [[n]] |\n|---|---|");
+    fn cells_keep_their_dollar_signs() {
+        let table = Table::parse("| $5-$10 | $100/$200 | $HOME/$USER | $$y$$ | $5 |\n|-|-|-|-|-|");
+        assert_eq!(
+            plain(&table, 80)[1],
+            "│ $5-$10 │ $100/$200 │ $HOME/$USER │ $$y$$ │ $5 │"
+        );
+    }
+
+    #[test]
+    fn cells_keep_strikethrough_math_and_wiki_links() {
+        let table = Table::parse("| ~~a ~b~ c~~ d | $x$ and [[n]] |\n|---|---|");
         let plain = InlineStyle::default();
         let struck = InlineStyle {
             strikethrough: true,
@@ -1000,22 +927,12 @@ mod tests {
             vec![vec![
                 vec![("a b c".into(), struck), (" d".into(), plain.clone())],
                 vec![
-                    ("x".into(), math),
-                    (" <br> ".into(), plain),
+                    ("$x$".into(), math),
+                    (" and ".into(), plain),
                     ("n".into(), wiki),
                 ],
             ]]
         );
-    }
-
-    #[test]
-    fn text_before_a_table_is_dropped() {
-        let table = Table::parse("<div>x</div>\n\n***\n\nsome\ntext $$y$$\n\n| a |\n|---|");
-        assert_eq!(table.aligns, vec![Alignment::None]);
-        assert_eq!(table.rows, vec![vec![cell("a")]]);
-        let empty = Table::parse("just\ntext");
-        assert_eq!(empty.aligns, vec![Alignment::None]);
-        assert!(empty.rows.is_empty());
     }
 
     #[test]
@@ -1164,6 +1081,62 @@ mod tests {
         assert_eq!(
             Table::parse("| aaaaaaaaaaaaaaaa | bbbbbbbbbbbbbbbbb |\n|---|---|").fit(20),
             None
+        );
+    }
+
+    #[test]
+    fn a_br_breaks_the_line_in_a_cell() {
+        let table = Table::parse(
+            "| a | b |\n|--:|---|\n| one <br> two three<br/>four | x |\n| y<br> | <br> |",
+        );
+        // As wide as the longest line, with no spaces at a break, and a
+        // break at the end adds no line.
+        assert_eq!(
+            plain(&table, 40),
+            vec![
+                "┌───────────┬───┐",
+                "│         a │ b │",
+                "├───────────┼───┤",
+                "│       one │ x │",
+                "│ two three │   │",
+                "│      four │   │",
+                "├╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌┤",
+                "│         y │   │",
+                "└───────────┴───┘",
+            ]
+        );
+        assert_eq!(
+            plain(&Table::parse("| a<br><br>b c |\n|---|"), 5),
+            ["─────", "a", "", "b c", "─────"]
+        );
+    }
+
+    #[test]
+    fn a_br_breaks_the_line_in_a_card() {
+        let table = Table::parse(
+            "| tool | isolation<br>kind | c |\n|---|---|---|\n\
+             | srt | on macOS<br>and Linux<br><br>only | |\n| lima<br>vm | full | d |",
+        );
+        assert_eq!(
+            plain(&table, 23),
+            vec![
+                "───────────────────────",
+                "tool:    srt",
+                "isolation",
+                "kind:",
+                "         on macOS",
+                "         and Linux",
+                "         ",
+                "         only",
+                "───────────────────────",
+                "tool:    lima",
+                "         vm",
+                "isolation",
+                "kind:",
+                "         full",
+                "c:       d",
+                "───────────────────────",
+            ]
         );
     }
 
@@ -1446,10 +1419,14 @@ mod tests {
             source
         };
         fuzz::run(80, table, |rng, source| {
-            let table = Table::parse(source);
-            if table.rows.is_empty() {
+            let doc = doc::parse(source);
+            let table = doc.blocks.iter().find_map(|b| match &b.kind {
+                BlockKind::Table { aligns, rows } => Some(Table::new(aligns, rows)),
+                _ => None,
+            });
+            let Some(table) = table else {
                 return;
-            }
+            };
             let widest = clusters(source).map(drawn_width).max();
             for avail in [1, 2, 9, 1 + rng.below(100)] {
                 let drawn = table.lines(avail, |style, _| style);

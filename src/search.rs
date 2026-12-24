@@ -7,7 +7,6 @@ use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::Line;
 
-use crate::doc::{Block, BlockKind, Document, Inline};
 use crate::heading::SizedLine;
 use crate::render::Layout;
 
@@ -57,13 +56,8 @@ impl Search {
     /// or changed in number, so the current one is the one `kept` names:
     /// the nth of the matches on the given rows, those of the block it was
     /// in, when it is still there.
-    pub fn refresh(
-        &mut self,
-        layout: &Layout,
-        doc: &Document,
-        kept: Option<(Range<usize>, usize)>,
-    ) {
-        self.matches = find(&self.term, layout, doc);
+    pub fn refresh(&mut self, layout: &Layout, kept: Option<(Range<usize>, usize)>) {
+        self.matches = find(&self.term, layout);
         self.current = kept.and_then(|(rows, nth)| {
             let i = self.matches.partition_point(|m| m.row < rows.start) + nth;
             self.matches
@@ -181,9 +175,9 @@ fn fold(c: char, ignore: bool) -> char {
 
 /// Every place `term` is drawn in `layout`, in reading order. Lines of a
 /// block drawn as an image are passed over, but a heading drawn as one
-/// matches on its first line by its text. Where the text wrapped, the lines
+/// matches on its first line, as often as its text does. Where the text wrapped, the lines
 /// are searched as one, with a space where the break dropped one.
-pub fn find(term: &str, layout: &Layout, doc: &Document) -> Vec<Match> {
+pub fn find(term: &str, layout: &Layout) -> Vec<Match> {
     if term.is_empty() {
         return Vec::new();
     }
@@ -209,13 +203,16 @@ pub fn find(term: &str, layout: &Layout, doc: &Document) -> Vec<Match> {
         {
             in_run(&std::mem::take(&mut run), &wanted, &mut out);
             if row == b.rows.start
-                && heading_text(&doc.blocks, &b.span).is_some_and(|text| {
-                    let text: Vec<char> = text.chars().map(|c| fold(c, ignore)).collect();
-                    text.windows(wanted.len()).any(|w| w == wanted)
-                })
+                && let Some(text) = &b.heading
             {
-                let cells = b.rows.clone().map(|r| (r, 0..0)).collect();
-                out.push(Match { row, cells });
+                // Found as on one line, to have as many matches as the text.
+                let mut found = Vec::new();
+                in_run(&in_line(&Line::raw(text), ignore, row), &wanted, &mut found);
+                let cells: Vec<_> = b.rows.clone().map(|r| (r, 0..0)).collect();
+                out.extend(found.iter().map(|_| Match {
+                    row,
+                    cells: cells.clone(),
+                }));
             }
             continue;
         }
@@ -328,32 +325,6 @@ fn in_run(run: &[Drawn], wanted: &[char], out: &mut Vec<Match>) {
     }
 }
 
-/// The text of the heading whose span is `span`, looking inside quotes,
-/// callouts, lists and the like.
-fn heading_text(blocks: &[Block], span: &Range<usize>) -> Option<String> {
-    blocks.iter().find_map(|b| match &b.kind {
-        BlockKind::Heading { content, .. } if b.span == *span => Some(
-            content
-                .iter()
-                .map(|i| match i {
-                    Inline::Text { text, .. } => text.as_str(),
-                    Inline::Break => " ",
-                })
-                .collect(),
-        ),
-        BlockKind::Quote(inner)
-        | BlockKind::Callout { blocks: inner, .. }
-        | BlockKind::Details { blocks: inner, .. } => heading_text(inner, span),
-        BlockKind::List { items, .. } => items
-            .iter()
-            .find_map(|item| heading_text(&item.blocks, span)),
-        BlockKind::Definition { definitions, .. } => definitions
-            .iter()
-            .find_map(|details| heading_text(details, span)),
-        _ => None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,7 +338,7 @@ mod tests {
     fn found(md: &str, term: &str) -> Vec<Match> {
         let doc = doc::parse(md);
         let layout = render(&doc, 40, &Images::new((8, 16)));
-        find(term, &layout, &doc)
+        find(term, &layout)
     }
 
     fn at(row: usize, cols: Range<u16>) -> Match {
@@ -401,10 +372,9 @@ mod tests {
             }],
             ..Layout::default()
         };
-        let doc = doc::parse("> ## Go 日\n");
-        assert_eq!(find("go", &layout, &doc), vec![at(0, 2..6)]);
-        assert_eq!(find("o 日", &layout, &doc), vec![at(0, 4..12)]);
-        assert_eq!(find("g o", &layout, &doc), vec![]);
+        assert_eq!(find("go", &layout), vec![at(0, 2..6)]);
+        assert_eq!(find("o 日", &layout), vec![at(0, 4..12)]);
+        assert_eq!(find("g o", &layout), vec![]);
     }
 
     /// The matches of `term` when the block that starts at the first `from`
@@ -423,7 +393,7 @@ mod tests {
             cols: 20,
             rows,
         });
-        find(term, &layout, &doc)
+        find(term, &layout)
     }
 
     #[test]
@@ -467,6 +437,23 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_drawn_as_an_image_matches_as_often_as_its_text_does() {
+        for (md, term, times) in [
+            ("# test the test\n", "test", 2),
+            ("# aaaaa\n", "aa", 2),
+            // Spaces are drawn as one, but not in code.
+            ("# Big  Title&nbsp;\n", "big title", 1),
+            ("# Big  Title\n", "big  title", 0),
+            ("# Run `a  b` now\n", "run a  b now", 1),
+        ] {
+            assert_eq!(found(md, term).len(), times, "{md:?} as text");
+            let image = found_in_image(md, "#", 1, term);
+            assert_eq!(image.len(), times, "{md:?}");
+            assert!(image.iter().all(|m| m.rows() == (0..2)), "{md:?}");
+        }
+    }
+
+    #[test]
     fn the_lines_of_a_picture_drawn_as_an_image_are_passed_over() {
         let md = "![big title](big.png)\n\nbig title\n";
         let text = found(md, "big title");
@@ -499,6 +486,14 @@ mod tests {
         let md = "```\nlet needle = 1;\n```\n\n| a | b |\n| - | - |\n| hay | needle |\n";
         let rows: Vec<usize> = found(md, "needle").iter().map(|m| m.row).collect();
         assert_eq!(rows.len(), 2, "{rows:?}");
+    }
+
+    #[test]
+    fn the_lines_of_a_cell_with_a_break_are_searched_one_at_a_time() {
+        let md = "| a | b |\n| - | - |\n| one<br>two | c |\n";
+        assert_eq!(found(md, "one"), [at(3, 2..5)]);
+        assert_eq!(found(md, "two"), [at(4, 2..5)]);
+        assert_eq!(found(md, "one two"), []);
     }
 
     #[test]
@@ -693,9 +688,9 @@ mod tests {
             let doc = doc::parse(source);
             let width = 1 + rng.below(120) as u16;
             let layout = render(&doc, width, &Images::text());
-            let letters = ["a", " ", "e", "日", "\u{301}", "İ", "b a"];
+            let letters = ["a", " ", "e", "日", "\u{301}", "\0", "İ", "b a"];
             for term in [fuzz::NEEDLE, rng.pick(&letters)] {
-                let found = find(term, &layout, &doc);
+                let found = find(term, &layout);
                 assert!(found.is_sorted_by_key(|m| m.row), "out of order");
                 for m in &found {
                     assert_eq!(Some(m.row), m.cells.first().map(|c| c.0));

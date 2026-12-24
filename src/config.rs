@@ -887,6 +887,7 @@ mod tests {
             "日",
             "👩\u{200d}👧",
             "e\u{301}",
+            "\\u0000",
             "pagedown",
             "Esc",
             "ctrl--",

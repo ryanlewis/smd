@@ -149,6 +149,7 @@ mod tests {
             "\\kern",
             "1",
             "99999999999",
+            "\0",
         ];
         let maths = |rng: &mut fuzz::Rng| -> String {
             (0..rng.below(25)).map(|_| rng.pick(PARTS)).collect()

@@ -14,20 +14,21 @@
 //! named [`JOB_THREAD`] so a panic hook can tell its panics from the app's.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use resvg::usvg::fontdb::Database;
 
 use crate::doc::{Block, BlockKind, FigureKind};
 use crate::theme;
-use crate::{kitty, maths, mermaid, raster, remote};
+use crate::{kitty, maths, mermaid, raster, remote, svg};
 
 /// How long a shared memory object sent to the terminal is left for it to
 /// read. The terminal reads it as soon as it gets the command and removes it;
@@ -44,7 +45,12 @@ pub struct Png {
     data: Vec<u8>,
     width: u32,
     height: u32,
+    /// The file it was read from, unless that was still being written.
+    stamp: Option<Stamp>,
 }
+
+/// When a file was last changed and its size, to tell whether it changed.
+type Stamp = (Option<SystemTime>, u64);
 
 impl Png {
     /// Check that `data` is a PNG and read its size.
@@ -63,7 +69,13 @@ impl Png {
             data,
             width,
             height,
+            stamp: None,
         })
+    }
+
+    /// How many pixels it has.
+    pub fn pixels(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
     }
 }
 
@@ -72,6 +84,16 @@ pub type Job = Box<dyn FnOnce() -> Result<Png, String> + Send>;
 
 /// The name of the threads jobs run on.
 pub const JOB_THREAD: &str = "smd-image";
+
+thread_local! {
+    /// On a thread running a job, gone once its image is no longer wanted.
+    static WANTED: RefCell<Option<Weak<()>>> = const { RefCell::new(None) };
+}
+
+/// False on a thread whose image has left the document.
+pub fn still_wanted() -> bool {
+    WANTED.with_borrow(|wanted| wanted.as_ref().is_none_or(|w| w.strong_count() > 0))
+}
 
 /// True on a thread running a job.
 pub fn in_job() -> bool {
@@ -174,6 +196,7 @@ enum State {
     Ready {
         png: Option<Vec<u8>>,
         px: (u32, u32),
+        stamp: Option<Stamp>,
     },
     /// Making it failed, for this reason.
     Failed(String),
@@ -185,7 +208,17 @@ struct Entry {
     /// The size the terminal has the image placed at. Set once it has been
     /// uploaded, which happens just before it is first placed.
     placed: Option<(u16, u16)>,
+    /// Whether a thread is making the image or looking at its file.
+    busy: bool,
+    /// Tells its threads, by going away with it, that it is not wanted.
+    wanted: Arc<()>,
+    /// The files to look at once that thread is done.
+    next: Option<Vec<PathBuf>>,
 }
+
+/// What a thread sends back for the entry with this key and id: its image,
+/// or `None` to keep the one it has.
+type Sent = (Key, u32, Result<Option<Png>, String>);
 
 pub struct Images {
     /// Cell size in pixels, width then height.
@@ -206,8 +239,21 @@ pub struct Images {
     shared_memory: bool,
     /// Shared memory objects sent to the terminal, and when.
     objects: Vec<(String, Instant)>,
-    tx: Sender<(Key, Result<Png, String>)>,
-    rx: Receiver<(Key, Result<Png, String>)>,
+    tx: Sender<Sent>,
+    rx: Receiver<Sent>,
+}
+
+impl Entry {
+    fn failed(&self) -> bool {
+        matches!(self.state, State::Failed(_))
+    }
+}
+
+/// The id `next`, moving it on to the one after.
+fn new_id(next: &mut u32) -> u32 {
+    let id = *next;
+    *next = id % kitty::MAX_ID + 1;
+    id
 }
 
 impl Images {
@@ -281,24 +327,77 @@ impl Images {
         if !self.graphics || self.entries.contains_key(&key) {
             return;
         }
-        let id = self.next_id;
-        self.next_id = id % kitty::MAX_ID + 1;
-        let tx = self.tx.clone();
-        let sent = key.clone();
-        std::thread::Builder::new()
-            .name(JOB_THREAD.into())
-            .spawn(move || {
-                let _ = tx.send((sent, run(job)));
-            })
-            .expect("failed to spawn thread");
+        let id = new_id(&mut self.next_id);
+        let wanted = Arc::new(());
+        let state = match self.start(key.clone(), id, &wanted, || run(job).map(Some)) {
+            Ok(()) => State::Loading,
+            Err(e) => State::Failed(e.to_string()),
+        };
         self.entries.insert(
             key,
             Entry {
                 id,
-                state: State::Loading,
+                busy: matches!(state, State::Loading),
+                wanted,
+                state,
                 placed: None,
+                next: None,
             },
         );
+    }
+
+    /// Do `work` on its own thread, for the entry `key` with this id, which
+    /// is `wanted`.
+    fn start<F>(&self, key: Key, id: u32, wanted: &Arc<()>, work: F) -> io::Result<()>
+    where
+        F: FnOnce() -> Result<Option<Png>, String> + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let wanted = Arc::downgrade(wanted);
+        let thread = std::thread::Builder::new().name(JOB_THREAD.into());
+        thread.spawn(move || {
+            WANTED.set(Some(wanted));
+            let _ = tx.send((key, id, work()));
+        })?;
+        Ok(())
+    }
+
+    /// Look again at the file of each image in `blocks`, for one that
+    /// changed. The old image stays until the new one is ready. One that
+    /// failed is left for [`Images::want`] to try again.
+    pub fn look_again(&mut self, blocks: &[Block], base: &Path) {
+        let mut files = HashMap::new();
+        each_block(blocks, &mut |block| match &block.kind {
+            BlockKind::Image { src, .. } if is_local(src) => {
+                files.insert(path_key(base, src), paths(base, src));
+            }
+            _ => {}
+        });
+        for (key, paths) in files {
+            if self.entries.get(&key).is_some_and(|e| !e.failed()) {
+                self.look(key, paths);
+            }
+        }
+    }
+
+    /// Look at `paths` for the image `key`, now or once its thread is done.
+    fn look(&mut self, key: Key, paths: Vec<PathBuf>) {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return;
+        };
+        if entry.busy {
+            entry.next = Some(paths);
+            return;
+        }
+        let shown = match entry.state {
+            State::Ready { stamp, .. } => stamp,
+            _ => None,
+        };
+        let (id, wanted) = (entry.id, entry.wanted.clone());
+        let started = self.start(key.clone(), id, &wanted, move || changed(paths, shown));
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.busy = started.is_ok();
+        }
     }
 
     /// Ask for exactly these images: start the new ones, try again the ones
@@ -316,7 +415,7 @@ impl Images {
             if laid_out.contains(key) {
                 return true;
             }
-            if matches!(entry.state, State::Failed(_)) {
+            if entry.failed() {
                 return false;
             }
             let kept = keep.contains(key);
@@ -356,19 +455,34 @@ impl Images {
     /// any did, so the layout must be redone.
     pub fn receive(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((key, result)) = self.rx.try_recv() {
+        while let Ok((key, id, result)) = self.rx.try_recv() {
             // Results for images that left the document are dropped.
-            let Some(entry) = self.entries.get_mut(&key) else {
+            let Some(entry) = self.entries.get_mut(&key).filter(|e| e.id == id) else {
                 continue;
             };
-            entry.state = match result {
-                Ok(png) => State::Ready {
+            entry.busy = false;
+            let next = entry.next.take();
+            let state = match result {
+                Ok(Some(png)) => Some(State::Ready {
                     px: (png.width, png.height),
                     png: Some(png.data),
-                },
-                Err(e) => State::Failed(e),
+                    stamp: png.stamp,
+                }),
+                Ok(None) => None,
+                Err(e) => Some(State::Failed(e)),
             };
-            changed = true;
+            if let Some(state) = state {
+                // The terminal has the old one under its id.
+                if entry.placed.take().is_some() {
+                    self.deleted.push(id);
+                    entry.id = new_id(&mut self.next_id);
+                }
+                entry.state = state;
+                changed = true;
+            }
+            if let Some(paths) = next {
+                self.look(key, paths);
+            }
         }
         changed
     }
@@ -504,12 +618,8 @@ pub fn wanted(block: &Block, base: &Path) -> Option<(Key, Job)> {
         BlockKind::Image { src, .. } if key.0.starts_with("url:") => remote::job(src.clone()),
         BlockKind::Image { src, .. } => {
             key = path_key(base, src);
-            let paths: Vec<_> = candidates(src).map(|src| base.join(src)).collect();
-            Box::new(move || {
-                // The first that is there, or the path as written for the error.
-                let path = paths.iter().find(|p| p.is_file()).unwrap_or(&paths[0]);
-                load(path)
-            })
+            let paths = paths(base, src);
+            Box::new(move || load(there(&paths)))
         }
         BlockKind::Figure {
             kind: FigureKind::Math,
@@ -532,23 +642,77 @@ fn path_key(base: &Path, src: &str) -> Key {
     Key(format!("path:{}", base.join(src).display()))
 }
 
+/// The files the image `src` of a note in `base` may be, in the order to look
+/// for them.
+fn paths(base: &Path, src: &str) -> Vec<PathBuf> {
+    candidates(src).map(|src| base.join(src)).collect()
+}
+
+/// The first of `paths` that is there, or the path as written for the error.
+fn there(paths: &[PathBuf]) -> &Path {
+    paths.iter().find(|p| p.is_file()).unwrap_or(&paths[0])
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let file = path.metadata().ok()?;
+    Some((file.modified().ok(), file.len()))
+}
+
+/// Whether `data` has its end if it is a PNG or a JPEG, which may load
+/// without it. Other files fail to.
+fn whole(data: &[u8]) -> bool {
+    let last = |mark: &[u8]| data.windows(mark.len()).rposition(|w| w == mark);
+    if data.starts_with(b"\x89PNG") {
+        last(b"IEND\xaeB`\x82").is_some()
+    } else if data.starts_with(b"\xff\xd8") {
+        // A thumbnail in it, which comes before its own pixels, has an end too.
+        last(b"\xff\xd9") > last(b"\xff\xda")
+    } else {
+        true
+    }
+}
+
+/// The image in the first of `paths` that is there, unless it is the one
+/// `shown`, cannot be read or is still being written. Fails when none is
+/// there, or it is an SVG that is given up on.
+fn changed(paths: Vec<PathBuf>, shown: Option<Stamp>) -> Result<Option<Png>, String> {
+    let path = there(&paths).to_path_buf();
+    if shown.is_some() && stamp(&path) == shown {
+        return Ok(None);
+    }
+    let file = path.clone();
+    match run(Box::new(move || load(&file))) {
+        Ok(png) => Ok(png.stamp.is_some().then_some(png)),
+        Err(e) if e == svg::GIVEN_UP => Err(e),
+        Err(e) => match path.metadata() {
+            Err(gone) if gone.kind() == io::ErrorKind::NotFound => Err(e),
+            _ => Ok(None),
+        },
+    }
+}
+
 /// Every image the blocks, and the blocks inside them, are drawn as.
 pub fn wanted_in(blocks: &[Block], base: &Path, out: &mut Vec<(Key, Job)>) {
+    each_block(blocks, &mut |block| out.extend(wanted(block, base)));
+}
+
+/// Call `f` on each of the blocks, and on the blocks inside them.
+fn each_block(blocks: &[Block], f: &mut impl FnMut(&Block)) {
     for block in blocks {
-        out.extend(wanted(block, base));
+        f(block);
         match &block.kind {
             BlockKind::Quote(inner)
             | BlockKind::Callout { blocks: inner, .. }
-            | BlockKind::Details { blocks: inner, .. } => wanted_in(inner, base, out),
-            BlockKind::Embed { doc, .. } => wanted_in(&doc.blocks, base, out),
+            | BlockKind::Details { blocks: inner, .. } => each_block(inner, f),
+            BlockKind::Embed { doc, .. } => each_block(&doc.blocks, f),
             BlockKind::List { items, .. } => {
                 for item in items {
-                    wanted_in(&item.blocks, base, out);
+                    each_block(&item.blocks, f);
                 }
             }
             BlockKind::Definition { definitions, .. } => {
                 for details in definitions {
-                    wanted_in(details, base, out);
+                    each_block(details, f);
                 }
             }
             _ => {}
@@ -609,16 +773,16 @@ fn percent_decode(src: &str) -> Option<String> {
 /// A PNG, GIF or JPEG file, told apart by its first bytes, or an SVG, told
 /// by its name. A GIF shows its first frame.
 fn load(path: &Path) -> Result<Png, String> {
+    let before = stamp(path);
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let named = |ext: &str| {
-        path.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-    };
-    if named("svg") || named("svgz") {
-        svg(&data, Hrefs::Beside(path.parent()))
+    let written = whole(&data) && stamp(path) == before;
+    let mut png = if svg::is_svg(path) {
+        svg(&data, Hrefs::Beside(path.parent()))?
     } else {
-        raster_image(data)
-    }
+        raster_image(data)?
+    };
+    png.stamp = before.filter(|_| written);
+    Ok(png)
 }
 
 /// A GIF, JPEG or PNG, told apart by their first bytes.
@@ -639,7 +803,7 @@ pub fn decode_remote(data: Vec<u8>) -> Result<Png, String> {
     let raster = [b"GIF8".as_slice(), b"\xff\xd8\xff", b"\x89PNG"];
     if raster.iter().any(|magic| data.starts_with(magic)) {
         if data.starts_with(b"\xff\xd8\xff") {
-            return jpeg(&data, GIF_MAX_PIXELS);
+            return jpeg(&data, MAX_PIXELS);
         }
         raster_image(data)
     } else if data.starts_with(b"\x1f\x8b") {
@@ -667,8 +831,8 @@ enum Hrefs<'a> {
     Embedded,
 }
 
-/// The most pixels a GIF's screen may have.
-const GIF_MAX_PIXELS: usize = 40_000_000;
+/// The most pixels an SVG, an image from the web or a GIF's screen may have.
+pub const MAX_PIXELS: usize = 40_000_000;
 
 /// A GIF's first frame, placed on its logical screen, which grows to hold the
 /// frame if it is too small. What the frame does not cover, and its
@@ -687,7 +851,7 @@ fn gif(data: &[u8]) -> Result<Png, String> {
     let frame_width = usize::from(frame.width);
     let width = screen.0.max(left + frame_width);
     let height = screen.1.max(top + usize::from(frame.height));
-    if width * height > GIF_MAX_PIXELS {
+    if width * height > MAX_PIXELS {
         return Err("GIF too large".into());
     }
     let mut pixels = vec![0u8; width * height * 4];
@@ -704,29 +868,47 @@ fn gif(data: &[u8]) -> Result<Png, String> {
 /// diagrams are drawn.
 const SVG_SCALE: f32 = 2.0;
 
-/// An SVG, drawn at [`SVG_SCALE`], or smaller to keep within
-/// [`GIF_MAX_PIXELS`]. Images it names are found as `hrefs` says; text is
-/// set in the fonts mermaid labels use.
-fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
+/// Gives a file an SVG names, if it may draw it.
+pub type Files<'a> = dyn Fn(&str) -> Option<Arc<Vec<u8>>> + Send + Sync + 'a;
+
+/// The PNG of an SVG, drawn at [`SVG_SCALE`], or smaller to keep within
+/// [`MAX_PIXELS`], and then divided by `shrink`. The images it names come from `files`; with none, it may
+/// use only those inside itself. Text is set in the fonts mermaid labels use.
+pub fn draw_svg(data: &[u8], files: Option<&Files>, shrink: f32) -> Result<Vec<u8>, String> {
+    let unzipped;
+    let data = if data.starts_with(b"\x1f\x8b") {
+        unzipped = resvg::usvg::decompress_svgz(data).map_err(|e| format!("SVG: {e}"))?;
+        &unzipped
+    } else {
+        data
+    };
+    let text = std::str::from_utf8(data).map_err(|e| format!("SVG: {e}"))?;
+    let text = css_fallbacks(text);
     let mut options = resvg::usvg::Options {
         fontdb: svg_fonts().clone(),
         ..Default::default()
     };
-    match hrefs {
-        Hrefs::Beside(dir) => options.resources_dir = dir.map(Path::to_path_buf),
-        Hrefs::Embedded => {
-            // usvg reads any other href as a file path; refuse them all.
-            options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-            options.image_href_resolver.resolve_data =
-                Box::new(|mime, data, _| web_data(mime, data));
-        }
+    let resolver = &mut options.image_href_resolver;
+    if let Some(files) = files {
+        resolver.resolve_string = Box::new(move |href, options| {
+            let data = files(href)?;
+            // `text/plain` is told by its bytes.
+            let mime = if svg::is_svg(Path::new(href)) {
+                "image/svg+xml"
+            } else {
+                "text/plain"
+            };
+            (options.image_href_resolver.resolve_data)(mime, data, options)
+        });
+    } else {
+        // usvg reads any other href as a file path; refuse them all.
+        resolver.resolve_string = Box::new(|_, _| None);
+        resolver.resolve_data = Box::new(|mime, data, _| web_data(mime, data));
     }
-    let fallbacks = std::str::from_utf8(data).ok().map(css_fallbacks);
-    let data = fallbacks.as_deref().map_or(data, str::as_bytes);
-    let tree = resvg::usvg::Tree::from_data(data, &options).map_err(|e| format!("SVG: {e}"))?;
+    let tree = resvg::usvg::Tree::from_str(&text, &options).map_err(|e| format!("SVG: {e}"))?;
     let (w, h) = (tree.size().width(), tree.size().height());
-    let most = (GIF_MAX_PIXELS as f32 / (w * h)).sqrt();
-    let scale = SVG_SCALE.min(most);
+    let most = (MAX_PIXELS as f32 / (w * h)).sqrt();
+    let scale = SVG_SCALE.min(most) / shrink;
     // Rounded down, so a shrunk SVG stays within the limit.
     let (width, height) = ((w * scale) as u32, (h * scale) as u32);
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or("SVG has no size")?;
@@ -740,16 +922,20 @@ fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
             [c.red(), c.green(), c.blue(), c.alpha()]
         })
         .collect();
-    Png::new(raster::encode(
-        width,
-        height,
-        png::ColorType::Rgba,
-        &pixels,
-    )?)
+    raster::encode(width, height, png::ColorType::Rgba, &pixels)
+}
+
+/// An SVG, drawn by [`svg::draw`] in its own process.
+fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
+    let dir = match hrefs {
+        Hrefs::Beside(dir) => dir.map(Path::to_path_buf),
+        Hrefs::Embedded => None,
+    };
+    svg::draw(data.to_vec(), dir)
 }
 
 /// A `data:` image inside an SVG from the web: a PNG, JPEG, GIF or WebP no
-/// larger than [`GIF_MAX_PIXELS`], as its header says. Not an SVG, as usvg
+/// larger than [`MAX_PIXELS`], as its header says. Not an SVG, as usvg
 /// would unzip a gzipped one with no limit on its size.
 fn web_data(mime: &str, data: Arc<Vec<u8>>) -> Option<resvg::usvg::ImageKind> {
     use resvg::usvg::ImageKind;
@@ -761,7 +947,7 @@ fn web_data(mime: &str, data: Arc<Vec<u8>>) -> Option<resvg::usvg::ImageKind> {
             .map(|size| (size.width, size.height))
             .ok()?,
     };
-    if width.saturating_mul(height) > GIF_MAX_PIXELS {
+    if width.saturating_mul(height) > MAX_PIXELS {
         return None;
     }
     match mime {
@@ -849,7 +1035,7 @@ fn var_closing_brackets(text: &str) -> HashMap<usize, usize> {
 /// The fonts SVG text is set in: the proportional ones mermaid labels use,
 /// for every family but monospace, and the monospace one code uses. Read
 /// once. Named fonts an SVG asks for that are not here fall back to these.
-fn svg_fonts() -> &'static Arc<Database> {
+pub fn svg_fonts() -> &'static Arc<Database> {
     static FONTS: OnceLock<Arc<Database>> = OnceLock::new();
     FONTS.get_or_init(|| {
         let mut db = Database::new();
@@ -887,9 +1073,9 @@ fn svg_fonts() -> &'static Arc<Database> {
     })
 }
 
-/// A JPEG in the colours the decoder gives, refused before it is decoded
-/// if its header claims more than `max_pixels`, as the decoder makes room
-/// for every pixel the header claims.
+/// A JPEG in the colours the decoder gives, upright. It is refused before it
+/// is decoded if its header claims more than `max_pixels`, as the decoder
+/// makes room for every pixel the header claims.
 fn jpeg(data: &[u8], max_pixels: usize) -> Result<Png, String> {
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     let mut decoder = zune_jpeg::JpegDecoder::new(io::Cursor::new(data));
@@ -907,8 +1093,94 @@ fn jpeg(data: &[u8], max_pixels: usize) -> Result<Png, String> {
         Some(ColorSpace::LumaA) => png::ColorType::GrayscaleAlpha,
         _ => return Err("JPEG colours not supported".into()),
     };
-    let data = raster::encode(info.width.into(), info.height.into(), color, &pixels)?;
+    let turn = exif(data).and_then(orientation);
+    let size = (info.width.into(), info.height.into());
+    let (pixels, (width, height)) = upright(pixels, size, color.samples(), turn.unwrap_or(1));
+    let data = raster::encode(width as u32, height as u32, color, &pixels)?;
     Png::new(data)
+}
+
+/// The first EXIF data in a JPEG. The decoder gives the last, which may be an
+/// old copy, or the end of data too long for one segment.
+fn exif(jpeg: &[u8]) -> Option<&[u8]> {
+    let mut rest = jpeg.get(2..)?;
+    // Up to the pixels, each segment is a marker and then its length, which
+    // counts itself.
+    while let [0xff, marker, after @ ..] = rest
+        && *marker != 0xda
+    {
+        if *marker == 0xff {
+            // Any number of these may come before a marker.
+            rest = &rest[1..];
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes(*after.first_chunk()?));
+        let segment = after.get(2..len)?;
+        if *marker == 0xe1
+            && let Some(exif) = segment.strip_prefix(b"Exif\0\0")
+            && (exif.starts_with(b"MM\0*") || exif.starts_with(b"II*\0"))
+        {
+            return Some(exif);
+        }
+        rest = &after[len..];
+    }
+    None
+}
+
+/// The orientation in a JPEG's EXIF data, from 1 to 8, which says how to turn
+/// the picture. `None` when there is none or it makes no sense.
+fn orientation(exif: &[u8]) -> Option<u8> {
+    let big = exif.starts_with(b"MM");
+    let number = |bytes: &[u8]| {
+        let add = |n: usize, b: &u8| n << 8 | usize::from(*b);
+        if big {
+            bytes.iter().fold(0, add)
+        } else {
+            bytes.iter().rev().fold(0, add)
+        }
+    };
+    // The tags are in a table: how many there are, then 12 bytes for each,
+    // which are its name, its type, how many values it has and the value.
+    let table = exif.get(number(exif.get(4..8)?)..)?;
+    let (count, tags) = table.split_at_checked(2)?;
+    let mut tags = tags.as_chunks::<12>().0.iter().take(number(count));
+    let tag = tags.find(|tag| number(&tag[..2]) == 0x0112)?;
+    let short = number(&tag[2..4]) == 3;
+    let value = number(&tag[8..10]);
+    (short && (1..=8).contains(&value)).then_some(value as u8)
+}
+
+/// The pixels of a picture `width` by `height`, of `samples` bytes each,
+/// turned to stand upright from an EXIF `orientation`, and its new size.
+fn upright(
+    pixels: Vec<u8>,
+    (width, height): (usize, usize),
+    samples: usize,
+    orientation: u8,
+) -> (Vec<u8>, (usize, usize)) {
+    if orientation == 1 {
+        return (pixels, (width, height));
+    }
+    // Rows and columns change places, and then either may be reversed.
+    let swapped = orientation >= 5;
+    let from_right = matches!(orientation, 2 | 3 | 7 | 8);
+    let from_bottom = matches!(orientation, 3 | 4 | 6 | 7);
+    let size = if swapped {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut out = Vec::with_capacity(pixels.len());
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let (x, y) = if swapped { (y, x) } else { (x, y) };
+            let x = if from_right { width - 1 - x } else { x };
+            let y = if from_bottom { height - 1 - y } else { y };
+            let at = (y * width + x) * samples;
+            out.extend_from_slice(&pixels[at..at + samples]);
+        }
+    }
+    (out, size)
 }
 
 /// A JPEG's width and height, from its header.
@@ -958,6 +1230,7 @@ pub mod tests {
         data.extend(w.to_be_bytes());
         data.extend(h.to_be_bytes());
         data.extend([8, 6, 0, 0, 0]);
+        data.extend(b"IEND\xaeB`\x82");
         data
     }
 
@@ -974,11 +1247,7 @@ pub mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             images.receive();
-            if !images
-                .entries
-                .values()
-                .any(|e| matches!(e.state, State::Loading))
-            {
+            if !images.entries.values().any(|e| e.busy) {
                 return;
             }
             assert!(Instant::now() < deadline, "images not ready");
@@ -1248,7 +1517,7 @@ pub mod tests {
             .write_image_data(&vec![0; (side * side / 8) as usize])
             .unwrap();
         writer.finish().unwrap();
-        assert!((side * side) as usize > GIF_MAX_PIXELS);
+        assert!((side * side) as usize > MAX_PIXELS);
         let small = raster::encode(1, 1, png::ColorType::Grayscale, &[0]).unwrap();
         let body = format!(
             "<image xlink:href='{}' width='5' height='3' preserveAspectRatio='none'/>\
@@ -1293,6 +1562,75 @@ pub mod tests {
         let a = images.ready(&file_key("a.png")).unwrap();
         assert_eq!(a.px, (30, 40));
         assert_eq!(images.ready(&file_key("missing.png")), None);
+    }
+
+    #[test]
+    fn a_file_looked_at_while_it_loads_is_looked_at_once_more() {
+        let dir = TempDir::new("images-loading");
+        let doc = parse("![d](d.png)\n");
+        let (key, _) = wanted(&doc.blocks[0], &dir).unwrap();
+        let mut images = Images::new((10, 20));
+        images.set_base(&dir);
+        // It loads as the file was, and only then is the file looked at.
+        let (go, wait) = channel::<()>();
+        let job: Job = Box::new(move || {
+            wait.recv().unwrap();
+            Png::new(png(10, 10))
+        });
+        images.want(vec![(key.clone(), job)]);
+        std::fs::write(dir.join("d.png"), png(200, 200)).unwrap();
+        images.look_again(&doc.blocks, &dir);
+        go.send(()).unwrap();
+        settle(&mut images);
+        let ready = images.ready(&file_key("d.png")).unwrap();
+        assert_eq!(ready.px, (200, 200));
+
+        // A result for an image that left and came back is dropped.
+        let late = Png::new(png(10, 10)).map(Some);
+        images.tx.send((key, ready.id + 1, late)).unwrap();
+        assert!(!images.receive());
+        assert_eq!(images.ready(&file_key("d.png")), Some(ready));
+    }
+
+    #[test]
+    fn a_file_with_a_new_time_is_a_new_picture() {
+        let dir = TempDir::new("images-time");
+        let path = dir.join("d.png");
+        std::fs::write(&path, png(10, 10)).unwrap();
+        let shown = load(&path).unwrap().stamp;
+        assert!(shown.is_some());
+        let look = || changed(vec![path.clone()], shown);
+        assert_eq!(look(), Ok(None));
+        // Of the same length.
+        std::fs::write(&path, png(20, 20)).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(look().unwrap().unwrap().width, 20);
+    }
+
+    #[test]
+    fn half_a_picture_does_not_replace_the_one_shown() {
+        let dir = TempDir::new("images-half");
+        let mut data = Vec::new();
+        let mut encoder = ::png::Encoder::new(&mut data, 5, 3);
+        encoder.set_color(::png::ColorType::Grayscale);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[7; 15]).unwrap();
+        writer.finish().unwrap();
+        let jpeg = include_bytes!("../tests/fixtures/red-5x3.jpg").to_vec();
+        let frame = gif::Frame::from_rgb(5, 3, &[9; 45]);
+        let gif = gif_bytes(5, 3, &[frame]);
+        for (name, data) in [("d.png", data), ("d.jpg", jpeg), ("d.gif", gif)] {
+            let path = dir.join(name);
+            let look = |data: &[u8]| {
+                std::fs::write(&path, data).unwrap();
+                changed(vec![path.clone()], Some((None, 0))).unwrap()
+            };
+            assert!(look(&data).is_some(), "{name}");
+            for cut in 1..data.len() - 2 {
+                assert!(look(&data[..cut]).is_none(), "{name} {cut}");
+            }
+        }
     }
 
     #[test]
@@ -1448,6 +1786,143 @@ pub mod tests {
         assert!(r > 150 && g < 80 && b < 80, "{r} {g} {b}");
     }
 
+    /// EXIF data whose only tag is `orientation`, in either byte order.
+    fn exif_saying(orientation: u8, big: bool) -> Vec<u8> {
+        let numbers: [&[u8]; 6] = [
+            &[42, 0],
+            &[8, 0, 0, 0],
+            &[1, 0],
+            &[0x12, 1],
+            &[3, 0],
+            &[1, 0, 0, 0],
+        ];
+        let mut data = if big { b"MM".to_vec() } else { b"II".to_vec() };
+        for number in numbers.into_iter().chain([&[orientation, 0][..]]) {
+            let mut number = number.to_vec();
+            if big {
+                number.reverse();
+            }
+            data.extend(number);
+        }
+        // The rest of the value, and no more tags.
+        data.extend([0; 6]);
+        data
+    }
+
+    /// The 5 by 3 JPEG with a block of EXIF data for each of `exif`, before
+    /// its own.
+    fn jpeg_with(exif: &[&[u8]]) -> Vec<u8> {
+        let jpeg = include_bytes!("../tests/fixtures/red-5x3.jpg");
+        let mut data = jpeg[..2].to_vec();
+        for exif in exif {
+            let len = (2 + 6 + exif.len() as u16).to_be_bytes();
+            data.extend([&b"\xff\xe1"[..], &len, b"Exif\0\0", *exif].concat());
+        }
+        data.extend(&jpeg[2..]);
+        data
+    }
+
+    #[test]
+    fn a_jpeg_is_turned_as_its_exif_says() {
+        for big in [false, true] {
+            for orientation in 0..=9 {
+                let data = jpeg_with(&[&exif_saying(orientation, big)]);
+                let size = if (5..=8).contains(&orientation) {
+                    (3, 5)
+                } else {
+                    (5, 3)
+                };
+                for png in [load_bytes("turned.jpg", &data), decode_remote(data.clone())] {
+                    let png = png.unwrap();
+                    assert_eq!((png.width, png.height), size, "{orientation} {big}");
+                    assert!(pixel_rgb(&png)[0] > 150, "{orientation} {big}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_exif_data_of_a_jpeg_says_how_to_turn_it() {
+        let (stored, turned) = (exif_saying(1, false), exif_saying(6, true));
+        let rest = b"the rest of a long block";
+        for (exif, size) in [
+            ([stored.as_slice(), &turned], (5, 3)),
+            ([&turned, &stored], (3, 5)),
+            ([&turned, rest], (3, 5)),
+            ([rest, &turned], (3, 5)),
+        ] {
+            let png = decode_remote(jpeg_with(&exif)).unwrap();
+            assert_eq!((png.width, png.height), size, "{exif:?}");
+        }
+    }
+
+    #[test]
+    fn a_broken_segment_ends_the_search_for_exif_data() {
+        let turned = exif_saying(6, false);
+        let good = jpeg_with(&[&turned]);
+        assert_eq!(exif(&good), Some(turned.as_slice()));
+        let end = 2 + 4 + 6 + turned.len();
+        for cut in 0..end {
+            assert_eq!(exif(&good[..cut]), None, "{cut}");
+        }
+        // Lengths of nothing, less than their own two bytes, and too much.
+        for len in [[0, 0], [0, 1], [0xff, 0xff]] {
+            let before = [b"\xff\xd8\xff\xe0", &len[..], &good[2..]].concat();
+            assert_eq!(exif(&before), None, "{len:?}");
+        }
+        // Bytes that fill up the space before a marker.
+        let filled = [b"\xff\xd8\xff\xff", &good[2..]].concat();
+        assert_eq!(exif(&filled), Some(turned.as_slice()));
+    }
+
+    #[test]
+    fn each_orientation_is_turned_upright() {
+        for (orientation, rows) in [
+            (1, "abc def"),
+            (2, "cba fed"),
+            (3, "fed cba"),
+            (4, "def abc"),
+            (5, "ad be cf"),
+            (6, "da eb fc"),
+            (7, "fc eb da"),
+            (8, "cf be ad"),
+        ] {
+            // Two bytes for each pixel, which stay together.
+            let double = |s: &str| s.bytes().flat_map(|b| [b, b + 1]).collect::<Vec<_>>();
+            let (pixels, (width, _)) = upright(double("abcdef"), (3, 2), 2, orientation);
+            let turned: Vec<_> = pixels.chunks(width * 2).map(<[u8]>::to_vec).collect();
+            let wanted: Vec<_> = rows.split(' ').map(double).collect();
+            assert_eq!(turned, wanted, "{orientation}");
+        }
+    }
+
+    #[test]
+    fn broken_exif_leaves_a_jpeg_as_it_is() {
+        let good = exif_saying(6, false);
+        assert_eq!(orientation(&good), Some(6));
+        for cut in 0..20 {
+            assert_eq!(orientation(&good[..cut]), None, "{cut}");
+            assert!(
+                load_bytes("broken.jpg", &jpeg_with(&[&good[..cut]])).is_ok(),
+                "{cut}"
+            );
+        }
+        // Whatever a byte says, nothing outside the data is read.
+        for at in 0..good.len() {
+            for byte in 0..=u8::MAX {
+                let mut bad = good.clone();
+                bad[at] = byte;
+                orientation(&bad);
+            }
+        }
+        // Another type, and a table past the end.
+        for (at, bytes) in [(12, [4, 0].as_slice()), (4, &[0xff; 4])] {
+            let mut bad = good.clone();
+            bad[at..at + bytes.len()].copy_from_slice(bytes);
+            assert_eq!(orientation(&bad), None);
+        }
+    }
+
     /// The first pixel of an RGB PNG.
     fn pixel_rgb(png: &Png) -> [u8; 3] {
         decoded(png)[..3].try_into().unwrap()
@@ -1524,7 +1999,7 @@ pub mod tests {
         let png = load_bytes("huge.svg", &svg_bytes(40_000, 20_000, "")).unwrap();
         let pixels = u64::from(png.width) * u64::from(png.height);
         assert!(
-            pixels <= GIF_MAX_PIXELS as u64,
+            pixels <= MAX_PIXELS as u64,
             "{} x {}",
             png.width,
             png.height
@@ -1552,6 +2027,70 @@ pub mod tests {
         if raster::sans_files().is_some() {
             assert!(pixels_rgba(&text.unwrap()).iter().any(|p| p[3] > 0));
         }
+    }
+
+    /// `body` drawn with as much stack as in its own process.
+    fn draw_body(body: &str) -> Result<Png, String> {
+        let data = svg_bytes(9, 9, body);
+        let thread = std::thread::Builder::new().stack_size(svg::STACK);
+        let drawn = thread.spawn(move || svg(&data, Hrefs::Embedded)).unwrap();
+        drawn.join().unwrap()
+    }
+
+    fn nested(tag: &str, n: usize) -> String {
+        format!(
+            "{}{}",
+            format!("<{tag}>").repeat(n),
+            format!("</{tag}>").repeat(n)
+        )
+    }
+
+    /// `n` elements of an SVG, each drawn with the next.
+    fn chain(tag: &str, property: &str, n: usize) -> String {
+        let link = |i: usize| {
+            format!(
+                "<{tag} id='i{i}' width='9' height='9'>\
+                 <path d='M0 0h9v9' {property}='url(#i{})'/></{tag}>",
+                i + 1
+            )
+        };
+        let links: String = (0..n).map(link).collect();
+        format!("{links}<path d='M0 0h9v9' {property}='url(#i0)'/>")
+    }
+
+    #[test]
+    fn an_edit_that_takes_an_svg_past_a_limit_is_shown() {
+        let dir = TempDir::new("images-limit");
+        let path = dir.join("a.svg");
+        let shown = Some((None, 0));
+        let changed = || changed(vec![path.clone()], shown);
+        let whole = svg_bytes(4, 3, "");
+        std::fs::write(&path, &whole).unwrap();
+        assert!(matches!(changed(), Ok(Some(_))));
+        // Half written, so the old one stays.
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        assert_eq!(changed(), Ok(None));
+        std::fs::write(&path, [&whole, svg::tests::LIMIT].concat()).unwrap();
+        assert_eq!(changed(), Err(svg::GIVEN_UP.into()));
+    }
+
+    #[test]
+    fn a_deeply_nested_svg_is_drawn() {
+        draw_body(&nested("svg", 1000)).unwrap();
+        draw_body(&format!("<text>{}</text>", nested("tspan", 3000))).unwrap();
+        draw_body(&chain("clipPath", "clip-path", 2000)).unwrap();
+        draw_body(&chain("pattern", "fill", 2000)).unwrap();
+    }
+
+    #[test]
+    fn an_svg_with_many_flat_clip_paths_is_drawn() {
+        let clip = |i| {
+            format!(
+                "<clipPath id='c{i}'><path d='M0 0h9v9'/></clipPath>\
+                 <path d='M0 0h9v9' clip-path='url(#c{i})'/>"
+            )
+        };
+        draw_body(&(0..20_000).map(clip).collect::<String>()).unwrap();
     }
 
     #[test]
@@ -1637,7 +2176,6 @@ pub mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn shared_memory_uploads_name_an_object_removed_on_exit() {
         let mut images = Images::new((10, 20));
@@ -1701,7 +2239,6 @@ pub mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_object_whose_upload_failed_is_still_removed() {
         let mut images = Images::new((10, 20));
@@ -1720,7 +2257,6 @@ pub mod tests {
         assert!(images.objects.is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn unread_objects_are_removed_after_a_while() {
         let mut images = Images::new((10, 20));
@@ -1855,7 +2391,6 @@ pub mod tests {
         assert!(out.is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_panic_hook_removes_objects_the_terminal_did_not_read() {
         let mut images = Images::new((10, 20));
@@ -2038,8 +2573,7 @@ pub mod tests {
         assert!(out.is_empty());
     }
 
-    /// A small valid image of each kind smd reads, and an SVG with some of
-    /// the others inside it.
+    /// Small valid images of the kinds made of pixels.
     fn small_images() -> Vec<Vec<u8>> {
         let gray = raster::encode(3, 2, png::ColorType::Grayscale, &[90; 6]).unwrap();
         let rgba = raster::encode(4, 4, png::ColorType::Rgba, &[200; 64]).unwrap();
@@ -2050,29 +2584,7 @@ pub mod tests {
         frame.transparent = Some(1);
         let interlaced = gif_bytes(4, 4, &[frame.clone(), frame]);
         let jpeg = include_bytes!("../tests/fixtures/red-5x3.jpg").to_vec();
-        let svg = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg' \
-            xmlns:xlink='http://www.w3.org/1999/xlink' viewBox='0 0 20 10'>\
-            <style>.a{fill:var(--x, var(--y,red))}</style>\
-            <defs><linearGradient id='g'><stop offset='0' stop-color='red'/>\
-            <stop offset='1' stop-opacity='.5'/></linearGradient>\
-            <pattern id='p' width='2' height='2'><path d='M0 0l1 1'/></pattern>\
-            <filter id='f'><feGaussianBlur stdDeviation='2'/></filter>\
-            <clipPath id='c'><circle r='4'/></clipPath></defs>\
-            <g filter='url(#f)' clip-path='url(#c)' transform='rotate(9) scale(.5)'>\
-            <rect class='a' width='9' height='9' fill='url(#g)'/></g>\
-            <path d='M1 1C2 2 3 3 4 1a1 2 0 0 1 3 3z' stroke='url(#p)' stroke-dasharray='1 2'/>\
-            <text x='1' y='9' font-size='4'>a日<tspan dy='1'>b</tspan></text>";
-        let used = "<symbol id='s' viewBox='0 0 1 1'><use xlink:href='#s'/></symbol>\
-            <use xlink:href='#s'/><mask id='m'><rect mask='url(#m)'/></mask></svg>";
-        let nested = [
-            ("image/png", &rgba),
-            ("image/gif", &plain),
-            ("image/jpeg", &jpeg),
-        ];
-        let nested = nested.map(|(mime, data)| data_url(mime, data));
-        let nested = nested.map(|url| format!("<image width='4' height='4' href='{url}'/>"));
-        let svg = format!("{svg}{}{used}", nested.concat()).into_bytes();
-        vec![gray, rgba, plain, interlaced, jpeg, svg.clone(), svg]
+        vec![gray, rgba, plain, interlaced, jpeg]
     }
 
     #[test]
@@ -2107,9 +2619,6 @@ pub mod tests {
             }
             for mime in ["image/png", "image/gif", "image/webp", "image/jpeg"] {
                 web_data(mime, Arc::new(data.clone()));
-            }
-            if let Ok(text) = std::str::from_utf8(data) {
-                css_fallbacks(text);
             }
         });
     }

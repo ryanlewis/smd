@@ -16,6 +16,7 @@ mod raster;
 mod remote;
 mod render;
 mod search;
+mod svg;
 mod table;
 #[cfg(test)]
 mod testdir;
@@ -31,6 +32,9 @@ use std::time::Duration;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
+
+#[global_allocator]
+static MEMORY: svg::Memory = svg::Memory;
 
 /// A sexy markdown reader for the terminal
 #[derive(Parser)]
@@ -236,6 +240,25 @@ fn finished(result: io::Result<()>) -> Result<(), Failure> {
     result.map_err(Failure::new)
 }
 
+/// `message` without its control characters but for line ends. A file's name
+/// can hold some, which could send the terminal commands.
+fn printable(message: &str) -> String {
+    let kept = message.chars().filter(|&c| c == '\n' || !c.is_control());
+    kept.collect()
+}
+
+/// The arguments smd was given. Exits when they are not valid, or when they
+/// ask for the help or the version.
+fn arguments() -> Args {
+    Args::try_parse().unwrap_or_else(|err| {
+        if err.use_stderr() {
+            let _ = write!(io::stderr(), "{}", printable(&err.to_string()));
+            std::process::exit(err.exit_code());
+        }
+        err.exit()
+    })
+}
+
 /// The exit code for how smd ended, after writing a failure's message to
 /// `err`.
 fn exit_code(result: Result<(), Failure>, err: &mut impl Write) -> ExitCode {
@@ -243,7 +266,7 @@ fn exit_code(result: Result<(), Failure>, err: &mut impl Write) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             // Panics when it cannot write, as `eprintln!` does.
-            if let Err(e) = writeln!(err, "smd: {}", failure.message) {
+            if let Err(e) = writeln!(err, "smd: {}", printable(&failure.message)) {
                 panic!("failed printing to stderr: {e}");
             }
             ExitCode::from(failure.code)
@@ -297,7 +320,14 @@ fn set_panic_hook(uploaded: images::Uploaded, mouse: bool) {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    // What starts smd can have it ignored, and then no process smd starts
+    // could be waited for.
+    // SAFETY: signal only sets what the signal does, before any thread runs.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    if svg::asked() {
+        svg::serve();
+    }
+    let args = arguments();
     let result = smd(args);
     // A run that failed because a stop signal came ends by that signal, as
     // one that did not fail does, and prints nothing: after SIGHUP the

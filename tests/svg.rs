@@ -1,6 +1,5 @@
 //! SVGs are drawn by a second smd process, which these tests start by hand
 //! or through a whole smd on a terminal.
-#![cfg(unix)]
 
 use std::fs::File;
 use std::io::{Cursor, Read, Write};

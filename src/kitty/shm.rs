@@ -4,7 +4,6 @@
 //! object once it has read it; [`unlink`] removes one it never read.
 
 use std::io;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The longest name macOS takes, the leading slash included. Linux takes
@@ -20,7 +19,6 @@ pub fn name(pid: u32, n: u32) -> String {
 /// Make a new object holding `data` and return its name. Only this user can
 /// read it. An object of that name already there is left alone and is an
 /// error.
-#[cfg(unix)]
 pub fn create(data: &[u8]) -> io::Result<String> {
     use std::ffi::CString;
     use std::fs::File;
@@ -53,11 +51,6 @@ pub fn create(data: &[u8]) -> io::Result<String> {
     }
 }
 
-#[cfg(not(unix))]
-pub fn create(_: &[u8]) -> io::Result<String> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-
 /// Write `data` into the new, empty object `file`. Linux writes: there a
 /// mapping of a full tmpfs fails with SIGBUS when touched, while `write`
 /// returns an error.
@@ -69,7 +62,7 @@ fn fill(mut file: &std::fs::File, data: &[u8]) -> io::Result<()> {
 
 /// Write `data` into the new, empty object `file`. macOS has no `write` on
 /// shared memory, so the object is sized and mapped.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn fill(file: &std::fs::File, data: &[u8]) -> io::Result<()> {
     file.set_len(data.len() as u64)?;
     if data.is_empty() {
@@ -101,13 +94,10 @@ fn fill(file: &std::fs::File, data: &[u8]) -> io::Result<()> {
 
 /// Remove the object `name`, if it is still there.
 pub fn unlink(name: &str) {
-    #[cfg(unix)]
     if let Ok(c_name) = std::ffi::CString::new(name) {
         // SAFETY: c_name is a valid C string.
         unsafe { libc::shm_unlink(c_name.as_ptr()) };
     }
-    #[cfg(not(unix))]
-    let _ = name;
 }
 
 #[cfg(test)]
@@ -122,7 +112,6 @@ mod tests {
     }
 
     /// Whether the object `name` is there, by opening it to read.
-    #[cfg(unix)]
     fn exists(name: &str) -> bool {
         let c_name = std::ffi::CString::new(name).unwrap();
         // SAFETY: c_name is a valid C string; the descriptor is closed.
@@ -135,7 +124,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn create_holds_the_data_until_unlinked() {
         let data: Vec<u8> = (0..10_000).map(|i| i as u8).collect();
@@ -181,7 +169,6 @@ mod tests {
         unlink(&name);
     }
 
-    #[cfg(unix)]
     #[test]
     fn each_object_gets_a_new_name() {
         let a = create(b"a").unwrap();

@@ -1450,7 +1450,7 @@ pub(crate) fn clusters(s: &str) -> impl Iterator<Item = &str> {
 /// font joins them into, but each takes a cell.
 pub(crate) fn drawn_width(s: &str) -> usize {
     if s.is_ascii() {
-        return s.width();
+        return s.bytes().filter(|b| !b.is_ascii_control()).count();
     }
     let span = Span::raw(s);
     let clusters = span.styled_graphemes(Style::default());
@@ -2552,7 +2552,7 @@ mod tests {
 
     #[test]
     fn a_tab_stops_where_the_text_before_it_is_drawn() {
-        for text in ["ab", LAM_ALEF, "ｶﾞ", "👍🏽", "日本語"] {
+        for text in ["ab", "\u{1b}[1mab", LAM_ALEF, "ｶﾞ", "👍🏽", "日本語"] {
             let mut col = 0;
             let expanded = expand_tabs(&format!("{text}\t|"), &mut col);
             let mut buf = Buffer::empty(Rect::new(0, 0, 12, 1));
@@ -2564,8 +2564,8 @@ mod tests {
     }
 
     #[test]
-    fn a_table_keeps_its_borders_in_line_after_lam_alef_and_sound_marks() {
-        for text in [LAM_ALEF, "ｶﾞ"] {
+    fn a_table_keeps_its_borders_in_line_whatever_its_characters() {
+        for text in [LAM_ALEF, "ｶﾞ", "a\u{1b}b"] {
             let md = format!("| a | b |\n|---|---|\n| {text} {text} | [x](x.md) |\n| c | d |\n");
             let layout = render(&parse(&md), 40, &no_images());
             let cells = drawn_cells(&layout, 40);

@@ -326,7 +326,11 @@ fn contents(
             kind: FigureKind::Table,
             source,
         } => {
-            let links = table(source, width, first, rest, &mut layout.lines);
+            let table = Table::parse(source);
+            if table.is_empty() {
+                return preformatted(source, Style::default(), width, first, rest, layout);
+            }
+            let links = self::table(&table, width, first, rest, &mut layout.lines);
             layout.links.extend(links);
         }
         // Without graphics an image block is never drawn, so it shows its
@@ -779,7 +783,7 @@ fn code_indented(
 /// A table drawn as text in the width its prefix leaves. Returns where the
 /// links in it landed.
 fn table(
-    source: &str,
+    table: &Table,
     width: usize,
     first: &[Span<'static>],
     rest: &[Span<'static>],
@@ -787,7 +791,7 @@ fn table(
 ) -> Vec<LinkSpot> {
     let prefix = spans_width(first).max(spans_width(rest));
     let avail = width.saturating_sub(prefix).max(1);
-    let drawn = Table::parse(source).lines(avail, inline_style);
+    let drawn = table.lines(avail, inline_style);
     let top = out.len();
     let line_prefix = |i: usize| if i == 0 { first } else { rest };
     for (i, line) in drawn.lines.into_iter().enumerate() {
@@ -2400,6 +2404,17 @@ mod tests {
             plain("```mermaid\ngraph TD\n  A --> B\n```\n", 40),
             vec!["graph TD", "  A --> B"]
         );
+    }
+
+    #[test]
+    fn a_table_block_with_no_table_in_it_shows_its_source() {
+        let mut doc = parse("| a |\n|---|\n");
+        let BlockKind::Figure { source, .. } = &mut doc.blocks[0].kind else {
+            panic!("not a table");
+        };
+        *source = "- a | b\n--|--".into();
+        let layout = render(&doc, 40, &no_images());
+        assert_eq!(texts(&layout), ["- a | b", "--|--"]);
     }
 
     #[test]

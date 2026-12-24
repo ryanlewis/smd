@@ -84,6 +84,11 @@ impl Table {
         builder.finish()
     }
 
+    /// Whether no table was found in the source, so there is none to draw.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     /// The table drawn in `avail` columns: as it is when it fits, with its
     /// cells wrapped when that breaks few words and takes no more lines than
     /// cards, and as cards otherwise. `styled` turns a cell's inline style into a

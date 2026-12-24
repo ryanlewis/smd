@@ -112,6 +112,11 @@ impl Embedder<'_> {
                         *wiki = false;
                     }
                 }
+                BlockKind::Table { rows, .. } => {
+                    for cell in rows.iter_mut().flatten() {
+                        self.rebase_links(cell, from);
+                    }
+                }
                 BlockKind::Quote(inner) => self.rebase(inner, from),
                 BlockKind::Callout {
                     callout: Callout { title: head, .. },
@@ -327,6 +332,26 @@ mod tests {
             .map(|b| doc.source[b.span.clone()].trim())
             .collect();
         assert_eq!(text, ["## Two", "y", "### Deeper", "z"]);
+    }
+
+    #[test]
+    fn a_nested_heading_embed_shows_the_section_under_the_first() {
+        let b = "# Two\n\nx\n\n# One\n\n## Two\n\ny\n\n### Deeper\n\n## Three\n\nz\n";
+        let v = TempVault::new(
+            "embed-nested",
+            &[("a.md", "![[b#One#Two]]\n\n![[b#Three#Two]]"), ("b.md", b)],
+        );
+        let doc = v.open("a.md");
+        let BlockKind::Embed { doc: shown, .. } = &doc.blocks[0].kind else {
+            panic!("not embedded: {:?}", doc.blocks);
+        };
+        let text = shown
+            .blocks
+            .iter()
+            .map(|b| shown.source[b.span.clone()].trim());
+        assert_eq!(text.collect::<Vec<_>>(), ["## Two", "y", "### Deeper"]);
+        // One that is not found stays a link.
+        assert!(matches!(doc.blocks[1].kind, BlockKind::Paragraph(_)));
     }
 
     #[test]
@@ -716,6 +741,36 @@ mod tests {
                 Inline::Break => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn links_in_a_table_in_an_embed_lead_where_they_do_from_its_note() {
+        let v = TempVault::new(
+            "embed-table",
+            &[
+                ("a.md", "![[sub/b]]\n\nx[^1]\n\n[^1]: Of a."),
+                (
+                    "sub/b.md",
+                    "| [h](c.md) | b |\n|---|---|\n| [docs][1] | y[^n] |\n\n\
+                     [1]: c.md\n\n[^n]: Of b.",
+                ),
+                ("sub/c.md", ""),
+            ],
+        );
+        let doc = v.open("a.md");
+        let sub = absolute(v.0.join("sub"));
+        let sub = sub.display();
+        let links = render(&doc, 40, &Images::new((8, 16))).links;
+        let dests: Vec<&str> = links.iter().map(|l| l.link.dest.as_str()).collect();
+        assert_eq!(
+            // After the link in the embed's title.
+            dests[1..4],
+            [
+                format!("{sub}/c.md"),
+                format!("{sub}/c.md"),
+                format!("{sub}/b.md#fn:1"),
+            ]
+        );
     }
 
     #[test]

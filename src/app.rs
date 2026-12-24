@@ -250,7 +250,7 @@ impl View {
         // The match is only the same one while its block's text is.
         let kept = kept.zip(span).and_then(|((a, nth), span)| {
             let a = a.moved(&old.source, &self.doc.source)?;
-            let text = &old.source[span.clone()];
+            let text = old.source.get(span.clone())?;
             let new = self.doc.source.get(a.start..a.start + span.len());
             (new == Some(text)).then_some((a, nth))
         });
@@ -3190,6 +3190,19 @@ mod tests {
         assert_eq!(rows(&b), 4);
         b.view.show(parse(note), dir.to_path_buf());
         assert_eq!(rows(&b), 3);
+    }
+
+    #[test]
+    fn a_reload_on_a_match_in_details_in_a_quote_keeps_the_match() {
+        let md = "> <p>\n> 日本<details open><summary>needle</summary>a</details>\n";
+        let (mut b, _dir) = browser("reload-details", &[("a.md", md)]);
+        for c in "/needle".chars() {
+            enter(&mut b, KeyCode::Char(c));
+        }
+        enter(&mut b, KeyCode::Enter);
+        assert_eq!(b.view.search.current, Some(0));
+        enter(&mut b, KeyCode::Char('r'));
+        assert_eq!(b.view.search.current, Some(0));
     }
 
     #[test]

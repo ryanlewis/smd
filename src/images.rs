@@ -285,17 +285,20 @@ impl Images {
         self.next_id = id % kitty::MAX_ID + 1;
         let tx = self.tx.clone();
         let sent = key.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(JOB_THREAD.into())
             .spawn(move || {
                 let _ = tx.send((sent, run(job)));
-            })
-            .expect("failed to spawn thread");
+            });
+        let state = match thread {
+            Ok(_) => State::Loading,
+            Err(e) => State::Failed(e.to_string()),
+        };
         self.entries.insert(
             key,
             Entry {
                 id,
-                state: State::Loading,
+                state,
                 placed: None,
             },
         );
@@ -707,7 +710,7 @@ const SVG_SCALE: f32 = 2.0;
 /// An SVG, drawn at [`SVG_SCALE`], or smaller to keep within
 /// [`GIF_MAX_PIXELS`]. Images it names are found as `hrefs` says; text is
 /// set in the fonts mermaid labels use.
-fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
+fn draw_svg(text: &str, hrefs: Hrefs) -> Result<Png, String> {
     let mut options = resvg::usvg::Options {
         fontdb: svg_fonts().clone(),
         ..Default::default()
@@ -721,9 +724,7 @@ fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
                 Box::new(|mime, data, _| web_data(mime, data));
         }
     }
-    let fallbacks = std::str::from_utf8(data).ok().map(css_fallbacks);
-    let data = fallbacks.as_deref().map_or(data, str::as_bytes);
-    let tree = resvg::usvg::Tree::from_data(data, &options).map_err(|e| format!("SVG: {e}"))?;
+    let tree = resvg::usvg::Tree::from_str(text, &options).map_err(|e| format!("SVG: {e}"))?;
     let (w, h) = (tree.size().width(), tree.size().height());
     let most = (GIF_MAX_PIXELS as f32 / (w * h)).sqrt();
     let scale = SVG_SCALE.min(most);
@@ -746,6 +747,93 @@ fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
         png::ColorType::Rgba,
         &pixels,
     )?)
+}
+
+/// The stack an SVG is drawn with. One of [`SVG_MAX_LEVELS`] takes up to a
+/// quarter of it, or half in a debug build. What is not used takes no memory.
+const SVG_STACK: usize = 128 << 20;
+
+/// The most levels an SVG may have, as [`svg_levels`] counts them.
+const SVG_MAX_LEVELS: usize = 10_000;
+
+/// An SVG, drawn by [`draw_svg`] on a thread with room for its levels, as
+/// usvg goes down them by recursion. One with too many is refused, as running
+/// out of stack ends smd.
+fn svg(data: &[u8], hrefs: Hrefs) -> Result<Png, String> {
+    let unzipped;
+    let data = if data.starts_with(b"\x1f\x8b") {
+        unzipped = resvg::usvg::decompress_svgz(data).map_err(|e| format!("SVG: {e}"))?;
+        &unzipped
+    } else {
+        data
+    };
+    let text = std::str::from_utf8(data).map_err(|e| format!("SVG: {e}"))?;
+    let text = css_fallbacks(text);
+    if svg_levels(&text) > SVG_MAX_LEVELS {
+        return Err("SVG: nested too deeply".into());
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name(JOB_THREAD.into())
+            .stack_size(SVG_STACK)
+            .spawn_scoped(scope, || draw_svg(&text, hrefs))
+            .map_err(|e| format!("SVG: {e}"))?
+            .join()
+            .unwrap_or_else(|panic| panic::resume_unwind(panic))
+    })
+}
+
+/// How many levels the SVG `text` has: those of the document, and those of
+/// each element that others are drawn with, such as a clip path or a pattern,
+/// as each may be drawn with the next. Of those that lead to no other, only
+/// the deepest counts. 0 when it cannot be read, which is left for usvg to say.
+fn svg_levels(text: &str) -> usize {
+    use resvg::usvg::roxmltree::{Document, Node, ParsingOptions};
+    let options = ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let Ok(xml) = Document::parse_with_options(text, options) else {
+        return 0;
+    };
+    let used = ["clipPath", "mask", "pattern", "marker", "filter"];
+    let elements: Vec<_> = xml.descendants().filter(|n| n.is_element()).collect();
+    // A style sheet may give any element a link.
+    let sheet = elements.iter().any(|n| n.has_tag_name("style"));
+    let links = |n: &Node| {
+        let mut all = n.attributes();
+        sheet || all.any(|a| a.name() == "href" || a.value().contains("url("))
+    };
+    // The elements with a link, theirs or one they may inherit.
+    let mut linked = HashSet::new();
+    for node in &elements {
+        let parent = node.parent_element();
+        if links(node) || parent.is_some_and(|p| linked.contains(&p.id())) {
+            linked.insert(node.id());
+        }
+    }
+    // The levels under each element, which comes before those inside it.
+    let mut under = HashMap::new();
+    let (mut levels, mut deepest) = (0, 0);
+    for node in elements.iter().rev() {
+        let own = 1 + under.remove(&node.id()).unwrap_or(0);
+        let parent = node.parent_element();
+        let link = linked.contains(&node.id());
+        if parent.is_none() || (link && used.contains(&node.tag_name().name())) {
+            levels += own;
+        } else if used.contains(&node.tag_name().name()) {
+            deepest = own.max(deepest);
+        }
+        if let Some(parent) = parent {
+            let most = under.entry(parent.id()).or_insert(0);
+            *most = own.max(*most);
+            // One with a link inside it leads there too.
+            if link {
+                linked.insert(parent.id());
+            }
+        }
+    }
+    levels + deepest
 }
 
 /// A `data:` image inside an SVG from the web: a PNG, JPEG, GIF or WebP no
@@ -1550,6 +1638,100 @@ pub mod tests {
         if raster::sans_files().is_some() {
             assert!(pixels_rgba(&text.unwrap()).iter().any(|p| p[3] > 0));
         }
+    }
+
+    fn draw_body(body: &str) -> Result<Png, String> {
+        svg(&svg_bytes(9, 9, body), Hrefs::Embedded)
+    }
+
+    fn nested(tag: &str, n: usize) -> String {
+        format!(
+            "{}{}",
+            format!("<{tag}>").repeat(n),
+            format!("</{tag}>").repeat(n)
+        )
+    }
+
+    /// `n` elements of an SVG, each drawn with the next.
+    fn chain(tag: &str, property: &str, n: usize) -> String {
+        let link = |i: usize| {
+            format!(
+                "<{tag} id='i{i}' width='9' height='9'>\
+                 <path d='M0 0h9v9' {property}='url(#i{})'/></{tag}>",
+                i + 1
+            )
+        };
+        let links: String = (0..n).map(link).collect();
+        format!("{links}<path d='M0 0h9v9' {property}='url(#i0)'/>")
+    }
+
+    #[test]
+    fn a_deeply_nested_svg_is_drawn() {
+        draw_body(&nested("svg", 1000)).unwrap();
+        draw_body(&format!("<text>{}</text>", nested("tspan", 3000))).unwrap();
+        draw_body(&chain("clipPath", "clip-path", 2000)).unwrap();
+        draw_body(&chain("pattern", "fill", 2000)).unwrap();
+    }
+
+    #[test]
+    fn an_svg_nested_too_deeply_fails() {
+        for body in [
+            format!("<text>{}</text>", nested("tspan", 50_000)),
+            chain("clipPath", "clip-path", 20_000),
+            chain("pattern", "fill", 20_000),
+        ] {
+            let error = draw_body(&body).unwrap_err();
+            assert_eq!(error, "SVG: nested too deeply");
+        }
+    }
+
+    #[test]
+    fn levels_are_counted_in_the_text_that_is_drawn() {
+        // Not XML until the fallback is put in.
+        let deep = nested("tspan", 50_000);
+        let error = draw_body(&format!("<text>var(<,{deep})</text>")).unwrap_err();
+        assert_eq!(error, "SVG: nested too deeply");
+    }
+
+    #[test]
+    fn levels_are_those_of_the_document_and_of_what_it_is_drawn_with() {
+        let svg = |body: &str| String::from_utf8(svg_bytes(9, 9, body)).unwrap();
+        let levels = |body: &str| svg_levels(&svg(body));
+        assert_eq!(levels(""), 1);
+        assert_eq!(levels("<g><g/><g><g/></g></g><g/>"), 4);
+        let mask = "<mask id='a'><g><path/></g></mask>";
+        assert_eq!(levels(mask), 4 + 3);
+        // Two that lead to no other are never gone down together.
+        assert_eq!(levels(&format!("<defs>{mask}{mask}</defs>")), 5 + 3);
+        // The first leads to the second, and the second to nothing: by an
+        // attribute, a style, a link, a style sheet or what it inherits.
+        let first = [
+            "<mask id='a'><g mask='url(#b)'/></mask>",
+            "<mask id='a'><g style='mask: url(#b)'/></mask>",
+            "<mask id='a'><use href='#b'/></mask>",
+            "<g fill='url(#b)'><mask id='a'><g/></mask></g>",
+        ];
+        for first in first {
+            assert_eq!(
+                levels(&format!("<g>{first}</g>{mask}")),
+                levels(&format!("<g>{first}</g>")) + 3,
+                "{first}"
+            );
+        }
+        let sheet = "<style>g { mask: url(#b) }</style>";
+        assert_eq!(levels(&format!("{sheet}{mask}{mask}")), 4 + 3 + 3);
+        assert_eq!(svg_levels("not an SVG"), 0);
+    }
+
+    #[test]
+    fn an_svg_with_many_flat_clip_paths_is_drawn() {
+        let clip = |i| {
+            format!(
+                "<clipPath id='c{i}'><path d='M0 0h9v9'/></clipPath>\
+                 <path d='M0 0h9v9' clip-path='url(#c{i})'/>"
+            )
+        };
+        draw_body(&(0..20_000).map(clip).collect::<String>()).unwrap();
     }
 
     #[test]

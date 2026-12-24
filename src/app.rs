@@ -3475,6 +3475,20 @@ mod tests {
     }
 
     #[test]
+    fn a_task_after_a_byte_order_mark_is_ticked_and_the_mark_kept() {
+        let (mut b, dir) = browser("tick-bom", &[("HOME.md", "\u{feff}- [ ] one\n- [ ] two\n")]);
+        let file = || std::fs::read_to_string(dir.join("HOME.md")).unwrap();
+        enter(&mut b, KeyCode::Tab);
+        enter(&mut b, KeyCode::Enter);
+        assert_eq!(file(), "\u{feff}- [x] one\n- [ ] two\n");
+        // Read again from the file, it is still there to untick.
+        b.view.reload(parse(&file()));
+        assert_eq!(b.view.selected, Some(Stop::Task(0)));
+        enter(&mut b, KeyCode::Enter);
+        assert_eq!(file(), "\u{feff}- [ ] one\n- [ ] two\n");
+    }
+
+    #[test]
     fn a_task_is_not_ticked_over_a_change_made_elsewhere() {
         let (mut b, dir) = browser("tick-changed", &[("HOME.md", "- [ ] one\n")]);
         let path = dir.join("HOME.md");
@@ -3745,6 +3759,59 @@ mod tests {
             "`<a name=\"x\">` <!-- <a name=\"x\"> --> %%<a name=\"x\">%% <b name=\"x\">\n",
         );
         assert!(!v.jump_to_heading("x"));
+    }
+
+    #[test]
+    fn a_line_holding_only_names_takes_no_room() {
+        let view = |md: &str| {
+            let mut v = new_view(md);
+            v.resize(20, 9);
+            v
+        };
+        let lines =
+            |v: &View| -> Vec<String> { v.layout.lines.iter().map(ToString::to_string).collect() };
+        let tag = "<a name=\"x\"></a>";
+        let two = format!("{tag} <a id=\"y\"></a>\n{tag}");
+        for (md, without) in [
+            (format!("a\n\n{tag}\n\n## b"), "a\n\n## b"),
+            (format!("a\n\n{two}\n\n## b"), "a\n\n## b"),
+            (format!("{tag}\n\na"), "a"),
+        ] {
+            let mut v = view(&md);
+            assert_eq!(lines(&v), lines(&view(without)), "{md:?}");
+            assert!(v.jump_to_heading("x"), "{md:?}");
+        }
+        // A no-break space and a space in code are there to be shown.
+        for shown in ["&nbsp;", "` `"] {
+            let md = format!("a\n\n{shown}\n\nb");
+            assert_eq!(lines(&view(&md)).len(), 5, "{md:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_holding_only_names_keeps_its_place_in_another_block() {
+        let tag = "<a name=\"x\"></a>";
+        for (md, shown) in [
+            (format!("a\n\n> {tag}\n\nb"), vec!["a", "", "│", "", "b"]),
+            (format!("- a\n- {tag}\n- b"), vec!["• a", "•", "• b"]),
+        ] {
+            let mut v = new_view(&md);
+            v.resize(20, 9);
+            let lines: Vec<_> = v.layout.lines.iter().map(ToString::to_string).collect();
+            assert_eq!(lines, shown, "{md:?}");
+        }
+        // A link to the name goes to its own item or fold, not what is next.
+        let fold = format!("<details><summary>S</summary>\n\nin\n\n{tag}\n\n</details>");
+        for (md, shown) in [
+            (format!("- a\n\n- {tag}\n\n- b"), ["•", "", "• b"]),
+            (fold, ["", "", "b"]),
+        ] {
+            let mut v = new_view(&format!("{0}{md}\n\nb\n\n{0}", paragraphs(10)));
+            v.resize(20, 5);
+            assert!(v.jump_to_heading("x"));
+            let lines = v.layout.lines[v.scroll..].iter().map(ToString::to_string);
+            assert_eq!(lines.take(3).collect::<Vec<_>>(), shown, "{md:?}");
+        }
     }
 
     #[test]

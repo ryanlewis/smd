@@ -421,25 +421,27 @@ impl Wanted {
 /// drawn from being tried again on every layout. Headings drawn as text
 /// have no image.
 ///
-/// A heading too wide for `cols` is wrapped at its spaces onto more lines,
-/// each as tall as one line of its level. A word too wide for a line has
-/// one to itself, and the image is shrunk to fit (see
-/// [`images::fit`](crate::images::fit)).
+/// A break in the heading starts a new line, and a line too wide for `cols`
+/// is wrapped at its spaces onto more, each as tall as one line of its
+/// level. A word too wide for a line has one to itself, and the image is
+/// shrunk to fit (see [`images::fit`](crate::images::fit)).
 pub fn wanted(level: u8, content: &[Inline], theme: Theme, cols: u16) -> Option<Wanted> {
     if drawn() != Drawn::Image {
         return None;
     }
-    let runs = runs(content);
+    let mut parts: Vec<_> = content.split(|i| *i == Inline::Break).map(runs).collect();
+    parts.retain(|runs| !runs.is_empty());
     let fonts = fonts()?;
     let emoji = raster::emoji();
-    if runs.is_empty() || pieces(&runs, fonts.0, fonts.1, emoji, colours(level, theme)).is_none() {
+    let colours = colours(level, theme);
+    let drawable = |runs: &Vec<Run>| pieces(runs, fonts.0, fonts.1, emoji, colours).is_some();
+    if parts.is_empty() || !parts.iter().all(drawable) {
         return None;
     }
     let cell = cell();
     let max = u32::from(cols.max(1)) * u32::from(cell.0);
-    let lines = wrap(&runs, |line| {
-        plan(fonts, level, line, cell, theme).is_ok_and(|p| p.width <= max)
-    });
+    let fits = |line: &[Run]| plan(fonts, level, line, cell, theme).is_ok_and(|p| p.width <= max);
+    let lines: Vec<_> = parts.iter().flat_map(|runs| wrap(runs, fits)).collect();
     let (w, h) = cell;
     Some(Wanted {
         name: format!("heading:{level}:{}:{w}x{h}:{lines:?}", theme.name()),
@@ -1243,6 +1245,24 @@ mod tests {
             measure(&sans, &pieces, 10.0),
             (12.0, [0.0, -7.0, 12.0, 0.0])
         );
+    }
+
+    #[test]
+    fn a_break_starts_a_line_of_its_own_in_the_image() {
+        if fonts().is_none() {
+            return;
+        }
+        let lines = |md| {
+            let (level, content) = heading(md);
+            wanted(level, &content, Theme::Dark, u16::MAX).map(|w| w.lines)
+        };
+        let two = Some(vec![vec![run("One")], vec![run("Two")]]);
+        assert_eq!(lines("# One<br>Two\n"), two);
+        assert_eq!(lines("# <br>One <br> Two<br>\n"), two);
+        assert_eq!(lines("One\\\nTwo\n===\n"), two);
+        // A line end with no break is a space.
+        assert_eq!(lines("One\nTwo\n===\n"), Some(vec![vec![run("One Two")]]));
+        assert_eq!(lines("# <br>\n"), None);
     }
 
     #[test]

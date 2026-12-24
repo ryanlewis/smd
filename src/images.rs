@@ -21,7 +21,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use resvg::usvg::fontdb::Database;
 
@@ -44,7 +44,12 @@ pub struct Png {
     data: Vec<u8>,
     width: u32,
     height: u32,
+    /// The file it was read from, unless that was still being written.
+    stamp: Option<Stamp>,
 }
+
+/// When a file was last changed and its size, to tell whether it changed.
+type Stamp = (Option<SystemTime>, u64);
 
 impl Png {
     /// Check that `data` is a PNG and read its size.
@@ -63,6 +68,7 @@ impl Png {
             data,
             width,
             height,
+            stamp: None,
         })
     }
 }
@@ -174,6 +180,7 @@ enum State {
     Ready {
         png: Option<Vec<u8>>,
         px: (u32, u32),
+        stamp: Option<Stamp>,
     },
     /// Making it failed, for this reason.
     Failed(String),
@@ -185,7 +192,15 @@ struct Entry {
     /// The size the terminal has the image placed at. Set once it has been
     /// uploaded, which happens just before it is first placed.
     placed: Option<(u16, u16)>,
+    /// Whether a thread is making the image or looking at its file.
+    busy: bool,
+    /// The files to look at once that thread is done.
+    next: Option<Vec<PathBuf>>,
 }
+
+/// What a thread sends back for the entry with this key and id: its image,
+/// or `None` to keep the one it has.
+type Sent = (Key, u32, Result<Option<Png>, String>);
 
 pub struct Images {
     /// Cell size in pixels, width then height.
@@ -206,8 +221,21 @@ pub struct Images {
     shared_memory: bool,
     /// Shared memory objects sent to the terminal, and when.
     objects: Vec<(String, Instant)>,
-    tx: Sender<(Key, Result<Png, String>)>,
-    rx: Receiver<(Key, Result<Png, String>)>,
+    tx: Sender<Sent>,
+    rx: Receiver<Sent>,
+}
+
+impl Entry {
+    fn failed(&self) -> bool {
+        matches!(self.state, State::Failed(_))
+    }
+}
+
+/// The id `next`, moving it on to the one after.
+fn new_id(next: &mut u32) -> u32 {
+    let id = *next;
+    *next = id % kitty::MAX_ID + 1;
+    id
 }
 
 impl Images {
@@ -281,27 +309,72 @@ impl Images {
         if !self.graphics || self.entries.contains_key(&key) {
             return;
         }
-        let id = self.next_id;
-        self.next_id = id % kitty::MAX_ID + 1;
-        let tx = self.tx.clone();
-        let sent = key.clone();
-        let thread = std::thread::Builder::new()
-            .name(JOB_THREAD.into())
-            .spawn(move || {
-                let _ = tx.send((sent, run(job)));
-            });
-        let state = match thread {
-            Ok(_) => State::Loading,
+        let id = new_id(&mut self.next_id);
+        let state = match self.start(key.clone(), id, || run(job).map(Some)) {
+            Ok(()) => State::Loading,
             Err(e) => State::Failed(e.to_string()),
         };
         self.entries.insert(
             key,
             Entry {
                 id,
+                busy: matches!(state, State::Loading),
                 state,
                 placed: None,
+                next: None,
             },
         );
+    }
+
+    /// Do `work` on its own thread, for the entry `key` with this id.
+    fn start<F>(&self, key: Key, id: u32, work: F) -> io::Result<()>
+    where
+        F: FnOnce() -> Result<Option<Png>, String> + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let thread = std::thread::Builder::new().name(JOB_THREAD.into());
+        thread.spawn(move || {
+            let _ = tx.send((key, id, work()));
+        })?;
+        Ok(())
+    }
+
+    /// Look again at the file of each image in `blocks`, for one that
+    /// changed. The old image stays until the new one is ready. One that
+    /// failed is left for [`Images::want`] to try again.
+    pub fn look_again(&mut self, blocks: &[Block], base: &Path) {
+        let mut files = HashMap::new();
+        each_block(blocks, &mut |block| match &block.kind {
+            BlockKind::Image { src, .. } if is_local(src) => {
+                files.insert(path_key(base, src), paths(base, src));
+            }
+            _ => {}
+        });
+        for (key, paths) in files {
+            if self.entries.get(&key).is_some_and(|e| !e.failed()) {
+                self.look(key, paths);
+            }
+        }
+    }
+
+    /// Look at `paths` for the image `key`, now or once its thread is done.
+    fn look(&mut self, key: Key, paths: Vec<PathBuf>) {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return;
+        };
+        if entry.busy {
+            entry.next = Some(paths);
+            return;
+        }
+        let shown = match entry.state {
+            State::Ready { stamp, .. } => stamp,
+            _ => None,
+        };
+        let id = entry.id;
+        let started = self.start(key.clone(), id, move || changed(paths, shown));
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.busy = started.is_ok();
+        }
     }
 
     /// Ask for exactly these images: start the new ones, try again the ones
@@ -319,7 +392,7 @@ impl Images {
             if laid_out.contains(key) {
                 return true;
             }
-            if matches!(entry.state, State::Failed(_)) {
+            if entry.failed() {
                 return false;
             }
             let kept = keep.contains(key);
@@ -359,19 +432,34 @@ impl Images {
     /// any did, so the layout must be redone.
     pub fn receive(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((key, result)) = self.rx.try_recv() {
+        while let Ok((key, id, result)) = self.rx.try_recv() {
             // Results for images that left the document are dropped.
-            let Some(entry) = self.entries.get_mut(&key) else {
+            let Some(entry) = self.entries.get_mut(&key).filter(|e| e.id == id) else {
                 continue;
             };
-            entry.state = match result {
-                Ok(png) => State::Ready {
+            entry.busy = false;
+            let next = entry.next.take();
+            let state = match result {
+                Ok(Some(png)) => Some(State::Ready {
                     px: (png.width, png.height),
                     png: Some(png.data),
-                },
-                Err(e) => State::Failed(e),
+                    stamp: png.stamp,
+                }),
+                Ok(None) => None,
+                Err(e) => Some(State::Failed(e)),
             };
-            changed = true;
+            if let Some(state) = state {
+                // The terminal has the old one under its id.
+                if entry.placed.take().is_some() {
+                    self.deleted.push(id);
+                    entry.id = new_id(&mut self.next_id);
+                }
+                entry.state = state;
+                changed = true;
+            }
+            if let Some(paths) = next {
+                self.look(key, paths);
+            }
         }
         changed
     }
@@ -507,12 +595,8 @@ pub fn wanted(block: &Block, base: &Path) -> Option<(Key, Job)> {
         BlockKind::Image { src, .. } if key.0.starts_with("url:") => remote::job(src.clone()),
         BlockKind::Image { src, .. } => {
             key = path_key(base, src);
-            let paths: Vec<_> = candidates(src).map(|src| base.join(src)).collect();
-            Box::new(move || {
-                // The first that is there, or the path as written for the error.
-                let path = paths.iter().find(|p| p.is_file()).unwrap_or(&paths[0]);
-                load(path)
-            })
+            let paths = paths(base, src);
+            Box::new(move || load(there(&paths)))
         }
         BlockKind::Figure {
             kind: FigureKind::Math,
@@ -535,23 +619,76 @@ fn path_key(base: &Path, src: &str) -> Key {
     Key(format!("path:{}", base.join(src).display()))
 }
 
+/// The files the image `src` of a note in `base` may be, in the order to look
+/// for them.
+fn paths(base: &Path, src: &str) -> Vec<PathBuf> {
+    candidates(src).map(|src| base.join(src)).collect()
+}
+
+/// The first of `paths` that is there, or the path as written for the error.
+fn there(paths: &[PathBuf]) -> &Path {
+    paths.iter().find(|p| p.is_file()).unwrap_or(&paths[0])
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let file = path.metadata().ok()?;
+    Some((file.modified().ok(), file.len()))
+}
+
+/// Whether `data` has its end if it is a PNG or a JPEG, which may load
+/// without it. Other files fail to.
+fn whole(data: &[u8]) -> bool {
+    let last = |mark: &[u8]| data.windows(mark.len()).rposition(|w| w == mark);
+    if data.starts_with(b"\x89PNG") {
+        last(b"IEND\xaeB`\x82").is_some()
+    } else if data.starts_with(b"\xff\xd8") {
+        // A thumbnail in it, which comes before its own pixels, has an end too.
+        last(b"\xff\xd9") > last(b"\xff\xda")
+    } else {
+        true
+    }
+}
+
+/// The image in the first of `paths` that is there, unless it is the one
+/// `shown`, cannot be read or is still being written. Fails when none is
+/// there.
+fn changed(paths: Vec<PathBuf>, shown: Option<Stamp>) -> Result<Option<Png>, String> {
+    let path = there(&paths).to_path_buf();
+    if shown.is_some() && stamp(&path) == shown {
+        return Ok(None);
+    }
+    let file = path.clone();
+    match run(Box::new(move || load(&file))) {
+        Ok(png) => Ok(png.stamp.is_some().then_some(png)),
+        Err(e) => match path.metadata() {
+            Err(gone) if gone.kind() == io::ErrorKind::NotFound => Err(e),
+            _ => Ok(None),
+        },
+    }
+}
+
 /// Every image the blocks, and the blocks inside them, are drawn as.
 pub fn wanted_in(blocks: &[Block], base: &Path, out: &mut Vec<(Key, Job)>) {
+    each_block(blocks, &mut |block| out.extend(wanted(block, base)));
+}
+
+/// Call `f` on each of the blocks, and on the blocks inside them.
+fn each_block(blocks: &[Block], f: &mut impl FnMut(&Block)) {
     for block in blocks {
-        out.extend(wanted(block, base));
+        f(block);
         match &block.kind {
             BlockKind::Quote(inner)
             | BlockKind::Callout { blocks: inner, .. }
-            | BlockKind::Details { blocks: inner, .. } => wanted_in(inner, base, out),
-            BlockKind::Embed { doc, .. } => wanted_in(&doc.blocks, base, out),
+            | BlockKind::Details { blocks: inner, .. } => each_block(inner, f),
+            BlockKind::Embed { doc, .. } => each_block(&doc.blocks, f),
             BlockKind::List { items, .. } => {
                 for item in items {
-                    wanted_in(&item.blocks, base, out);
+                    each_block(&item.blocks, f);
                 }
             }
             BlockKind::Definition { definitions, .. } => {
                 for details in definitions {
-                    wanted_in(details, base, out);
+                    each_block(details, f);
                 }
             }
             _ => {}
@@ -612,16 +749,20 @@ fn percent_decode(src: &str) -> Option<String> {
 /// A PNG, GIF or JPEG file, told apart by its first bytes, or an SVG, told
 /// by its name. A GIF shows its first frame.
 fn load(path: &Path) -> Result<Png, String> {
+    let before = stamp(path);
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let written = whole(&data) && stamp(path) == before;
     let named = |ext: &str| {
         path.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case(ext))
     };
-    if named("svg") || named("svgz") {
-        svg(&data, Hrefs::Beside(path.parent()))
+    let mut png = if named("svg") || named("svgz") {
+        svg(&data, Hrefs::Beside(path.parent()))?
     } else {
-        raster_image(data)
-    }
+        raster_image(data)?
+    };
+    png.stamp = before.filter(|_| written);
+    Ok(png)
 }
 
 /// A GIF, JPEG or PNG, told apart by their first bytes.
@@ -1044,6 +1185,7 @@ pub mod tests {
         data.extend(w.to_be_bytes());
         data.extend(h.to_be_bytes());
         data.extend([8, 6, 0, 0, 0]);
+        data.extend(b"IEND\xaeB`\x82");
         data
     }
 
@@ -1060,11 +1202,7 @@ pub mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             images.receive();
-            if !images
-                .entries
-                .values()
-                .any(|e| matches!(e.state, State::Loading))
-            {
+            if !images.entries.values().any(|e| e.busy) {
                 return;
             }
             assert!(Instant::now() < deadline, "images not ready");
@@ -1379,6 +1517,75 @@ pub mod tests {
         let a = images.ready(&file_key("a.png")).unwrap();
         assert_eq!(a.px, (30, 40));
         assert_eq!(images.ready(&file_key("missing.png")), None);
+    }
+
+    #[test]
+    fn a_file_looked_at_while_it_loads_is_looked_at_once_more() {
+        let dir = TempDir::new("images-loading");
+        let doc = parse("![d](d.png)\n");
+        let (key, _) = wanted(&doc.blocks[0], &dir).unwrap();
+        let mut images = Images::new((10, 20));
+        images.set_base(&dir);
+        // It loads as the file was, and only then is the file looked at.
+        let (go, wait) = channel::<()>();
+        let job: Job = Box::new(move || {
+            wait.recv().unwrap();
+            Png::new(png(10, 10))
+        });
+        images.want(vec![(key.clone(), job)]);
+        std::fs::write(dir.join("d.png"), png(200, 200)).unwrap();
+        images.look_again(&doc.blocks, &dir);
+        go.send(()).unwrap();
+        settle(&mut images);
+        let ready = images.ready(&file_key("d.png")).unwrap();
+        assert_eq!(ready.px, (200, 200));
+
+        // A result for an image that left and came back is dropped.
+        let late = Png::new(png(10, 10)).map(Some);
+        images.tx.send((key, ready.id + 1, late)).unwrap();
+        assert!(!images.receive());
+        assert_eq!(images.ready(&file_key("d.png")), Some(ready));
+    }
+
+    #[test]
+    fn a_file_with_a_new_time_is_a_new_picture() {
+        let dir = TempDir::new("images-time");
+        let path = dir.join("d.png");
+        std::fs::write(&path, png(10, 10)).unwrap();
+        let shown = load(&path).unwrap().stamp;
+        assert!(shown.is_some());
+        let look = || changed(vec![path.clone()], shown);
+        assert_eq!(look(), Ok(None));
+        // Of the same length.
+        std::fs::write(&path, png(20, 20)).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(look().unwrap().unwrap().width, 20);
+    }
+
+    #[test]
+    fn half_a_picture_does_not_replace_the_one_shown() {
+        let dir = TempDir::new("images-half");
+        let mut data = Vec::new();
+        let mut encoder = ::png::Encoder::new(&mut data, 5, 3);
+        encoder.set_color(::png::ColorType::Grayscale);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[7; 15]).unwrap();
+        writer.finish().unwrap();
+        let jpeg = include_bytes!("../tests/fixtures/red-5x3.jpg").to_vec();
+        let frame = gif::Frame::from_rgb(5, 3, &[9; 45]);
+        let gif = gif_bytes(5, 3, &[frame]);
+        for (name, data) in [("d.png", data), ("d.jpg", jpeg), ("d.gif", gif)] {
+            let path = dir.join(name);
+            let look = |data: &[u8]| {
+                std::fs::write(&path, data).unwrap();
+                changed(vec![path.clone()], Some((None, 0))).unwrap()
+            };
+            assert!(look(&data).is_some(), "{name}");
+            for cut in 1..data.len() - 2 {
+                assert!(look(&data[..cut]).is_none(), "{name} {cut}");
+            }
+        }
     }
 
     #[test]

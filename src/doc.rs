@@ -2333,9 +2333,9 @@ fn code_block(lang: Option<String>, code: String) -> BlockKind {
 /// checkbox, starts with a `|`: without one, `- a | b` would be a list.
 fn table_source(source: &str, range: Range<usize>) -> String {
     let mut lines = source[range].trim_end().lines();
-    // Other white space is a cell's text.
+    // The white space the parser skips: any other is a cell's text.
     let first = lines.next().unwrap_or("");
-    let first = first.trim_start_matches([' ', '\t']);
+    let first = first.trim_start_matches([' ', '\t', '\u{b}', '\u{c}']);
     let mut out = String::new();
     if !first.starts_with('|') {
         out.push('|');
@@ -2780,6 +2780,12 @@ mod tests {
                 "{lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_table_can_follow_a_page_break() {
+        let want = drawn("| a | b |\n|---|---|\n");
+        assert_eq!(drawn("\u{c}| a | b |\n|---|---|\n"), want);
     }
 
     #[test]

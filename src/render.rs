@@ -2842,6 +2842,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn coloured_code_with_an_emoji_keeps_to_the_width() {
+        // Outside a string, JSON matches each of these characters on its own.
+        let doc = parse("```json\n[ ❤\u{fe0f} xxxx👍🏽xxxx\n```\n");
+        let syntaxes = Some(highlight::syntax_set());
+        for width in 6..20 {
+            let layout = layout(&doc, width, &no_images(), Some(BG), syntaxes);
+            for line in &layout.lines {
+                assert_eq!(spans_width(&line.spans), usize::from(width), "{line:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_code_panel_broken_before_a_wide_character_is_searched_without_its_filler() {
         // One column is left for "界", so the panel fills it with a space.
         // An emoji and its skin tone, and a sound mark, take the columns they

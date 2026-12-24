@@ -130,8 +130,12 @@ pub fn highlight(set: Option<&SyntaxSet>, lang: &str, code: &str) -> Option<Vec<
         let end = line.len();
         let mut segments: Segments = Vec::new();
         let mut piece = |from: usize, to: usize, style| {
-            if from.min(end) < to.min(end) {
-                segments.push((line[from.min(end)..to.min(end)].to_string(), style));
+            let text = line.get(from..to.min(end)).unwrap_or_default();
+            match segments.last_mut() {
+                _ if text.is_empty() => {}
+                // Kept whole, as an emoji can be matched in several parts.
+                Some((last, of)) if *of == style => last.push_str(text),
+                _ => segments.push((text.to_string(), style)),
             }
         };
         match state.parse_line(&text, set) {
@@ -352,7 +356,7 @@ mod tests {
     #[test]
     fn single_quotes_are_strings_in_json5() {
         let lines = highlight(Some(syntax_set()), "json5", "{ a: 'it' }").unwrap();
-        let string = ("it".to_string(), Style::new().fg(Color::Green));
+        let string = ("'it'".to_string(), Style::new().fg(Color::Green));
         assert!(lines[0].contains(&string), "{lines:?}");
     }
 

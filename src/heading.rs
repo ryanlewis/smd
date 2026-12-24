@@ -91,9 +91,27 @@ pub fn set_drawn(drawn: Drawn) {
 
 #[cfg(test)]
 thread_local! {
-    /// How headings are drawn on this thread, for a test that lays them out
-    /// some other way than the tests beside it.
-    pub static DRAWN_HERE: std::cell::Cell<Option<Drawn>> = const { std::cell::Cell::new(None) };
+    static DRAWN_HERE: std::cell::Cell<Option<Drawn>> = const { std::cell::Cell::new(None) };
+}
+
+/// While it lives, how headings are drawn on this thread, for a test that lays
+/// them out some other way than the tests beside it.
+#[cfg(test)]
+pub struct DrawnHere;
+
+#[cfg(test)]
+impl DrawnHere {
+    pub fn new(drawn: Drawn) -> DrawnHere {
+        DRAWN_HERE.set(Some(drawn));
+        DrawnHere
+    }
+}
+
+#[cfg(test)]
+impl Drop for DrawnHere {
+    fn drop(&mut self) {
+        DRAWN_HERE.set(None);
+    }
 }
 
 fn drawn() -> Drawn {

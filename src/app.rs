@@ -5825,12 +5825,16 @@ mod tests {
         let path = first.path;
         let vault = RefCell::new(Some(first.vault));
         fuzz::run(40, fuzz::markdown, |rng, source| {
+            // Each of them, as ticking a task in one changes it.
+            for (name, text) in files {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
             std::fs::write(&path, source).unwrap();
             let v = vault.take().unwrap_or_else(|| Vault::for_file(&path));
             let doc = super::parse(&v, source, &path);
             // Images arrive when they are ready, so not in the short run,
             // which must do the same each time.
-            let images = if fuzz::long() && rng.one_in(8) {
+            let images = if rng.one_in(8) && fuzz::long() {
                 Images::new((8, 16))
             } else {
                 Images::text()
@@ -5961,7 +5965,7 @@ mod tests {
             "\u{200d}\u{1b}TYPED",
             "\u{1b}\u{200d}TYPED",
         ];
-        crate::heading::DRAWN_HERE.set(Some(crate::heading::Drawn::Sized));
+        let _sized = crate::heading::DrawnHere::new(crate::heading::Drawn::Sized);
         let (first, dir) = browser("fuzz-out", &[("main.md", ""), ("b.md", "# Heading\n")]);
         let path = first.path;
         let make = |rng: &mut fuzz::Rng| {

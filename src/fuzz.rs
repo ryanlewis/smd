@@ -3,15 +3,16 @@
 //! Each `fuzz_*` test makes inputs from a seed, runs one part of smd on them
 //! and checks what must always hold. With no variables set, a test runs a
 //! few fixed seeds. `SMD_FUZZ_SECS` makes it run for that many seconds from
-//! a new seed, and `SMD_FUZZ_SEED` picks the seed: on its own it runs that
-//! one input again.
+//! a new seed. `SMD_FUZZ_SEED` runs the input of one seed again, as a long run
+//! does when `SMD_FUZZ_SECS` is set too. A failure prints the command to use.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::io::{self, Write};
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Once;
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 /// How long one input may take before a long run is stopped as hung.
@@ -19,6 +20,9 @@ const HUNG: Duration = Duration::from_secs(30);
 
 /// How many smaller inputs to try for one that fails.
 const SHRINKS: usize = 20_000;
+
+/// How long to go on making one input smaller.
+const SHRINKING: Duration = Duration::from_secs(20);
 
 /// A small generator, SplitMix64: the same seed gives the same numbers on
 /// every machine.
@@ -112,7 +116,7 @@ impl Input for Vec<u8> {
 thread_local! {
     /// On a thread running an input, where and why it last panicked.
     static PANIC: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
-    static FUZZING: RefCell<bool> = const { RefCell::new(false) };
+    static FUZZING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Keep the panics of inputs being tried quiet, and note where they were.
@@ -121,7 +125,7 @@ fn hook() {
     HOOK.call_once(|| {
         let before = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            if FUZZING.with_borrow(|f| !f) {
+            if !FUZZING.get() {
                 return before(info);
             }
             let at = info.location().map_or(String::new(), ToString::to_string);
@@ -143,33 +147,46 @@ fn fails<T>(seed: u64, input: &T, check: &impl Fn(&mut Rng, &T)) -> Option<(Stri
 }
 
 /// `input` made smaller for as long as it still fails at `at`: parts are
-/// taken out, large ones first, and the characters left made plain.
-fn shrunk<T: Input>(seed: u64, mut input: T, at: &str, check: &impl Fn(&mut Rng, &T)) -> T {
-    let mut tries = 0;
-    let mut same = |s: &T| {
-        tries += 1;
-        tries < SHRINKS && fails(seed, s, check).is_some_and(|(a, _)| a == at)
+/// taken out, large ones first, and the characters left made plain. `trying`
+/// is called before each try. Stops where it is after [`SHRINKS`] tries or
+/// [`SHRINKING`].
+fn shrunk<T: Input>(
+    seed: u64,
+    mut input: T,
+    at: &str,
+    check: &impl Fn(&mut Rng, &T),
+    trying: impl Fn(),
+) -> T {
+    let began = Instant::now();
+    let tries = Cell::new(0);
+    let more = || tries.get() < SHRINKS && began.elapsed() < SHRINKING;
+    let same = |s: &T| {
+        tries.set(tries.get() + 1);
+        trying();
+        fails(seed, s, check).is_some_and(|(a, _)| a == at)
     };
     loop {
         let mut smaller = false;
         let mut len = input.size().div_ceil(2);
         while len > 0 {
             let mut start = 0;
-            while start < input.size() {
+            while start < input.size() && more() {
                 let end = (start + len).min(input.size());
-                match input.without(start..end).filter(&mut same) {
+                match input.without(start..end).filter(same) {
                     Some(cut) => (input, smaller) = (cut, true),
                     None => start += len,
                 }
             }
             len /= 2;
         }
-        for i in 0..input.size() {
-            if let Some(plain) = input.plainer(i).filter(&mut same) {
+        let mut i = 0;
+        while i < input.size() && more() {
+            if let Some(plain) = input.plainer(i).filter(same) {
                 (input, smaller) = (plain, true);
             }
+            i += 1;
         }
-        if !smaller {
+        if !smaller || !more() {
             return input;
         }
     }
@@ -180,50 +197,78 @@ fn var(name: &str) -> Option<u64> {
     Some(value.parse().expect("a number"))
 }
 
-/// Whether this is a long run, or one input of it again, which the slowest
-/// targets keep to.
+/// Whether this is a long run, which the slowest targets keep to.
 pub fn long() -> bool {
-    var("SMD_FUZZ_SECS").or(var("SMD_FUZZ_SEED")).is_some()
+    var("SMD_FUZZ_SECS").is_some()
+}
+
+/// On a thread running an input, whether code is coloured, so that it does
+/// not hang on what the tests beside it have loaded: only in a long run.
+pub fn coloured() -> Option<bool> {
+    FUZZING.get().then(long)
+}
+
+/// Write `text` past the test harness, which keeps what a test prints until
+/// the test ends, and loses it when the process does.
+fn say(text: &str) {
+    let _ = writeln!(io::stderr(), "{text}");
+}
+
+/// Ends the process when no seed has come for [`HUNG`], saying the last. Also
+/// says now and then which it is on, as one that overflows the stack ends the
+/// process too.
+fn watch(name: String, seeds: Receiver<u64>) {
+    let mut said = Instant::now();
+    let mut last = 0;
+    loop {
+        match seeds.recv_timeout(HUNG) {
+            Ok(seed) => last = seed,
+            Err(RecvTimeoutError::Timeout) => {
+                say(&format!(
+                    "{name}: seed {last} hung\n  {}",
+                    again(&name, last)
+                ));
+                std::process::abort();
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if said.elapsed() > Duration::from_secs(5) {
+            say(&format!("{name}: at seed {last}"));
+            said = Instant::now();
+        }
+    }
+}
+
+/// The command that runs the input of `seed` again, as this run did.
+fn again(name: &str, seed: u64) -> String {
+    if long() {
+        format!("SMD_FUZZ_SECS=1 SMD_FUZZ_SEED={seed} cargo test --profile fuzz {name}")
+    } else {
+        format!("SMD_FUZZ_SEED={seed} cargo test {name}")
+    }
 }
 
 /// Try inputs from `make` with `check`, which panics on one that is handled
-/// wrongly: `cases` of them, or for as long as `SMD_FUZZ_SECS` says. Fails
-/// with the smallest input found for each place that panicked.
-pub fn run<T: Input>(cases: u64, make: impl Fn(&mut Rng) -> T, check: impl Fn(&mut Rng, &T)) {
+/// wrongly: `cases` of them, as many as `SMD_FUZZ_SECS` gives time for, or
+/// the one `SMD_FUZZ_SEED` names. Fails with the smallest input found for
+/// each place that panicked.
+pub fn run<T: Input, C: Fn(&mut Rng, &T)>(cases: u64, make: impl Fn(&mut Rng) -> T, check: C) {
     hook();
-    let (secs, seed) = (var("SMD_FUZZ_SECS"), var("SMD_FUZZ_SEED"));
+    let (secs, only) = (var("SMD_FUZZ_SECS"), var("SMD_FUZZ_SEED"));
     let clock = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    let first = match (secs, seed) {
-        (_, Some(seed)) => seed,
-        (Some(_), None) => clock().map_or(0, |d| d.as_micros() as u64),
-        (None, None) => 0,
-    };
-    let again = seed.is_some();
-    let name = std::thread::current().name().unwrap_or("").to_string();
-    // Says which input a long run is on when it hangs, or overflows the
-    // stack, which ends the process.
-    let (now, seen) = channel::<u64>();
-    let watch = secs.map(|_| {
-        let name = name.clone();
-        std::thread::spawn(move || {
-            let mut said = Instant::now();
-            let mut last = first;
-            loop {
-                match seen.recv_timeout(HUNG) {
-                    Ok(seed) => last = seed,
-                    Err(RecvTimeoutError::Timeout) => {
-                        eprintln!("{name}: seed {last} hung");
-                        std::process::abort();
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-                if said.elapsed() > Duration::from_secs(5) {
-                    eprintln!("{name}: at seed {last}");
-                    said = Instant::now();
-                }
-            }
-        })
+    let first = only.unwrap_or_else(|| match secs {
+        Some(_) => clock().map_or(0, |d| d.as_micros() as u64),
+        None => 0,
     });
+    // The test `check` was written in. Its thread has no name of its own when
+    // tests run one at a time.
+    let name = std::any::type_name::<C>().trim_end_matches("::{{closure}}");
+    let name = name.split_once("::").map_or(name, |(_, name)| name);
+    let (now, seeds) = channel();
+    if secs.is_some() {
+        let name = name.to_string();
+        std::thread::spawn(move || watch(name, seeds));
+    }
     let start = Instant::now();
     let mut failed: HashSet<String> = HashSet::new();
     let mut said = Vec::new();
@@ -231,30 +276,34 @@ pub fn run<T: Input>(cases: u64, make: impl Fn(&mut Rng) -> T, check: impl Fn(&m
     let mut seed = first;
     let mut done = 0;
     loop {
-        if watch.is_some() {
+        let trying = || {
             let _ = now.send(seed);
-        }
+        };
+        trying();
         let input = make(&mut Rng::new(seed));
         let began = Instant::now();
         if let Some((at, why)) = fails(seed, &input, &check)
             && failed.insert(at.clone())
         {
-            let input = shrunk(seed, input, &at, &check);
-            said.push(format!(
-                "seed {seed}: {why} at {at}\n  input {}",
-                input.show()
-            ));
+            let why = format!("seed {seed}: {why} at {at}\n  {}", again(name, seed));
+            // Before it is made smaller, which can hang in its turn.
             if secs.is_some() {
-                eprintln!("{name}: {}", said[said.len() - 1]);
+                say(&format!("{name}: {why}"));
             }
+            let input = shrunk(seed, input, &at, &check, trying).show();
+            if secs.is_some() {
+                say(&format!("{name}: seed {seed}: input {input}"));
+            }
+            said.push(format!("{why}\n  input {input}"));
         } else {
             slowest = slowest.max((began.elapsed(), seed));
         }
         done += 1;
         seed = seed.wrapping_add(1);
         let over = match secs {
+            _ if only.is_some() => true,
             Some(secs) => start.elapsed() >= Duration::from_secs(secs),
-            None => again || done >= cases,
+            None => done >= cases,
         };
         if over {
             break;
@@ -263,7 +312,9 @@ pub fn run<T: Input>(cases: u64, make: impl Fn(&mut Rng) -> T, check: impl Fn(&m
     drop(now);
     if secs.is_some() {
         let (took, at) = slowest;
-        eprintln!("{name}: {done} inputs from seed {first}, slowest {took:?} at seed {at}");
+        say(&format!(
+            "{name}: {done} inputs from seed {first}, slowest {took:?} at seed {at}"
+        ));
     }
     assert!(said.is_empty(), "\n{}", said.join("\n"));
 }

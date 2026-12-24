@@ -46,3 +46,9 @@ zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] 
 # ratatui's own crossterm, so it adds only the filedescriptor crate.
 [target.'cfg(target_os = "macos")'.dependencies]
 crossterm = { version = "=0.29.0", default-features = false, features = ["use-dev-tty"] }
+
+# For long fuzz runs: a release build that also catches overflows.
+[profile.fuzz]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true

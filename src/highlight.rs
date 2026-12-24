@@ -18,6 +18,10 @@ pub fn load_in_background() {
 
 /// The syntaxes, once they have loaded.
 pub fn ready() -> Option<&'static SyntaxSet> {
+    #[cfg(test)]
+    if let Some(coloured) = crate::fuzz::coloured() {
+        return coloured.then(syntax_set);
+    }
     SYNTAXES.get()
 }
 

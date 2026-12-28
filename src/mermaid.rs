@@ -135,9 +135,14 @@ fn draw(
 }
 
 /// Draw `source` with merman, in mermaid's own theme for `theme`, on a clear
-/// background.
+/// background. merman paints the dark theme's background grey and draws
+/// mermaid's shadow round each box unless told not to; on a dark terminal the
+/// shadow is a white glow.
 fn merman(source: &str, theme: Theme) -> Result<Vec<u8>, String> {
-    let config = MermaidConfig::from_value(serde_json::json!({ "theme": mermaid_theme(theme) }));
+    let config = MermaidConfig::from_value(serde_json::json!({
+        "theme": mermaid_theme(theme),
+        "themeVariables": { "dropShadow": "none" },
+    }));
     let renderer = merman::Renderer::new()
         .with_semantic_parser(SemanticParser::new().with_site_config(config));
     let request = PngRequest {
@@ -145,7 +150,9 @@ fn merman(source: &str, theme: Theme) -> Result<Vec<u8>, String> {
             environment: environment().clone(),
             ..SvgRequest::default()
         },
-        options: RasterOptions::default().with_scale(f32::from(SCALE)),
+        options: RasterOptions::default()
+            .with_scale(f32::from(SCALE))
+            .with_matte("transparent"),
     };
     let control = OperationControl::new().with_deadline(TIMEOUT);
     match renderer.render(RenderRequest::png(source, control, request)) {
@@ -493,6 +500,16 @@ mod tests {
         let be = |at: usize| u32::from_be_bytes(light[at..at + 4].try_into().unwrap());
         assert!(be(16) > be(20));
         assert_ne!(light, dark);
+        // The corner is clear, so the terminal's background shows.
+        for data in [light, dark] {
+            let mut reader = png::Decoder::new(std::io::Cursor::new(data))
+                .read_info()
+                .unwrap();
+            assert_eq!(reader.output_color_type().0, png::ColorType::Rgba);
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            reader.next_frame(&mut pixels).unwrap();
+            assert_eq!(pixels[3], 0);
+        }
     }
 
     #[test]

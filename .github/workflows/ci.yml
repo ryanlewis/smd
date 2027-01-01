@@ -17,7 +17,7 @@ env:
   # The toolchain the checks run on. The msrv job checks Cargo.toml's
   # rust-version on its own.
   # renovate: datasource=github-releases depName=rust-lang/rust
-  RUST_TOOLCHAIN: 1.100.1
+  RUST_TOOLCHAIN: 1.101.0
   CARGO_TERM_COLOR: always
   # Nothing here reads debug info, and it is more than half of the build. A failed
   # test still names its file and line.
